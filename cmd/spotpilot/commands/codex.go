@@ -35,12 +35,13 @@ func newCodexSetupCmd(flags *rootFlags) *cobra.Command {
 	return &cobra.Command{
 		Use:   "setup",
 		Short: "Inject spotpilot tool preferences into ~/.codex/AGENTS.md",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			r := renderer(flags)
+			r := renderer(cmd, flags)
 
 			home, err := os.UserHomeDir()
 			if err != nil {
-				return fmt.Errorf("cannot determine home directory: %w", err)
+				return cmdErr("codex setup", fmt.Errorf("cannot determine home directory: %w", err))
 			}
 
 			agentsFile := filepath.Join(home, codexAgentsPath)
@@ -55,7 +56,7 @@ func newCodexSetupCmd(flags *rootFlags) *cobra.Command {
 				block:         codexToolBlock,
 			})
 			if err != nil {
-				return err
+				return cmdErr("codex setup", err)
 			}
 
 			env := output.Envelope{

@@ -22,13 +22,17 @@ v1 commands express outcomes through these states in the `state` field:
 
 ## Error Categories and Exit Codes
 
-The initial error categories map to stable, documented exit codes:
+The error categories map to stable, documented exit codes and failure states:
 
-- `validation` — invalid input, missing required arguments
-- `auth` — authentication failures, expired sessions, `not_logged_in` state
-- `not_found` — no matching result for the given query
+| Exit Code | Category | Envelope `state` | Meaning |
+|---|---|---|---|
+| `0` | — | `ok`, `playing`, `paused`, `idle` | Success or idempotent no-op |
+| `1` | `error` | `error` | Generic/runtime failure |
+| `2` | `validation` | `error` | Unknown command, invalid flag/args, or invalid configuration |
+| `3` | `auth` | `not_logged_in` | Missing, expired, or failed authentication/session |
+| `4` | `not_found` | `not_found` | No matching track, album, or artist for the query |
 
-These categories should map to stable exit codes from the start.
+All failures — including Cobra argument, flag, unknown-command, and config validation errors — are rendered through the standard output envelope on `stdout` before exiting with the mapped code.
 
 ## Boundary Responsibilities
 

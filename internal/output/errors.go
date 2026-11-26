@@ -29,6 +29,9 @@ type AppError struct {
 
 func (e *AppError) Error() string {
 	if e.Err != nil {
+		if e.Message == "" {
+			return e.Err.Error()
+		}
 		return e.Message + ": " + e.Err.Error()
 	}
 	return e.Message

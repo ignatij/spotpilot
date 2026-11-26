@@ -11,7 +11,7 @@ LDFLAGS := -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.buildDate
 .PHONY: fmt build run test lint ci clean
 
 fmt:
-	@if [ -n "$(gofmt -l .)" ]; then \
+	@if [ -n "$$(gofmt -l .)" ]; then \
 		echo "The following files are not formatted:"; \
 		gofmt -l .; \
 		exit 1; \
@@ -31,7 +31,7 @@ lint:
 		golangci-lint run; \
 	else \
 		echo "golangci-lint not found; running via go run (first run may take a while)"; \
-		$(GO) run github.com/golangci/golangci-lint/cmd/golangci-lint@latest run; \
+		$(GO) run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run; \
 	fi
 
 ci: fmt lint test build

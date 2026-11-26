@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ignatij/spotpilot/internal/domain"
 )
 
 const (
@@ -86,7 +88,7 @@ func (p CookieTokenProvider) Token(ctx context.Context) (Token, error) {
 		return Token{}, err
 	}
 	if !containsCookie(cookiesList, "sp_dc") {
-		return Token{}, errors.New("missing sp_dc cookie; run 'spotpilot login' again")
+		return Token{}, fmt.Errorf("%w: missing sp_dc cookie; run 'spotpilot login' again", domain.ErrNotLoggedIn)
 	}
 
 	jar, err := cookiejar.New(nil)
@@ -147,6 +149,9 @@ func (p CookieTokenProvider) Token(ctx context.Context) (Token, error) {
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			return Token{}, fmt.Errorf("%w: cookie-backed token request failed (status %d): %s", domain.ErrNotLoggedIn, resp.StatusCode, strings.TrimSpace(string(body)))
+		}
 		return Token{}, fmt.Errorf("cookie-backed token request failed (status %d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 
@@ -155,7 +160,7 @@ func (p CookieTokenProvider) Token(ctx context.Context) (Token, error) {
 		return Token{}, err
 	}
 	if payload.AccessToken == "" || payload.IsAnonymous {
-		return Token{}, errors.New("missing access token from Spotify; run 'spotpilot login' again")
+		return Token{}, fmt.Errorf("%w: missing access token from Spotify; run 'spotpilot login' again", domain.ErrNotLoggedIn)
 	}
 
 	expiresAt := time.Now().Add(time.Duration(payload.ExpiresIn) * time.Second)

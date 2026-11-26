@@ -8,6 +8,7 @@ import (
 
 	"github.com/ignatij/spotpilot/internal/app"
 	"github.com/ignatij/spotpilot/internal/config"
+	"github.com/ignatij/spotpilot/internal/domain"
 	"github.com/ignatij/spotpilot/internal/integrations/auth"
 	"github.com/ignatij/spotpilot/internal/integrations/browser"
 	"github.com/ignatij/spotpilot/internal/integrations/spotify"
@@ -42,7 +43,7 @@ func buildDeps(cfg config.Config) (*deps, error) {
 			return nil, err
 		}
 		if sess == nil {
-			return nil, fmt.Errorf("not authenticated — run 'spotpilot login' first")
+			return nil, fmt.Errorf("%w: run 'spotpilot login' first", domain.ErrNotLoggedIn)
 		}
 
 		cookies := make([]*http.Cookie, 0, len(sess.Cookies))
@@ -60,7 +61,7 @@ func buildDeps(cfg config.Config) (*deps, error) {
 			})
 		}
 		if len(cookies) == 0 {
-			return nil, fmt.Errorf("no Spotify session cookies found — run 'spotpilot login' again")
+			return nil, fmt.Errorf("%w: no Spotify session cookies found — run 'spotpilot login' again", domain.ErrNotLoggedIn)
 		}
 		return cookies, nil
 	})

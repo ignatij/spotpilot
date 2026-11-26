@@ -4,6 +4,7 @@ package auth
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os/exec"
@@ -23,8 +24,8 @@ func newKeychainStore() (CredentialStore, error) {
 	return &keychainStore{}, nil
 }
 
-func (k *keychainStore) Load(_ context.Context) (*Session, error) {
-	out, err := exec.Command("security", "find-generic-password",
+func (k *keychainStore) Load(ctx context.Context) (*Session, error) {
+	out, err := exec.CommandContext(ctx, "security", "find-generic-password",
 		"-a", keychainAccount, "-s", keychainService, "-w").Output()
 	if err != nil {
 		// A non-zero exit (e.g. item not found) is not a store error.
@@ -34,8 +35,7 @@ func (k *keychainStore) Load(_ context.Context) (*Session, error) {
 		}
 		return nil, fmt.Errorf("reading from keychain: %w", err)
 	}
-	data := strings.TrimSpace(string(out))
-	sess, err := unmarshalSession([]byte(data))
+	sess, err := decodeKeychainPayload(strings.TrimSpace(string(out)))
 	if err != nil {
 		// Corrupted or unrecognised entry — treat as no session.
 		return nil, nil
@@ -43,24 +43,24 @@ func (k *keychainStore) Load(_ context.Context) (*Session, error) {
 	return sess, nil
 }
 
-func (k *keychainStore) Save(_ context.Context, sess *Session) error {
+func (k *keychainStore) Save(ctx context.Context, sess *Session) error {
 	data, err := marshalSession(sess)
 	if err != nil {
 		return fmt.Errorf("encoding session: %w", err)
 	}
-	// Delete any existing entry first to allow idempotent saves.
-	_ = exec.Command("security", "delete-generic-password",
-		"-a", keychainAccount, "-s", keychainService).Run()
 
-	if out, err := exec.Command("security", "add-generic-password",
-		"-a", keychainAccount, "-s", keychainService, "-w", string(data)).CombinedOutput(); err != nil {
+	// Pass the secret over stdin via `security -i` with hex encoding (-X)
+	// so session cookies are never exposed in process arguments (argv/ps).
+	cmd := exec.CommandContext(ctx, "security", "-i")
+	cmd.Stdin = strings.NewReader(formatKeychainSaveCommand(keychainAccount, keychainService, data))
+	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("writing to keychain: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
 
-func (k *keychainStore) Clear(_ context.Context) error {
-	err := exec.Command("security", "delete-generic-password",
+func (k *keychainStore) Clear(ctx context.Context) error {
+	err := exec.CommandContext(ctx, "security", "delete-generic-password",
 		"-a", keychainAccount, "-s", keychainService).Run()
 	// A non-zero exit simply means the item was not present — that is fine.
 	var ee *exec.ExitError
@@ -68,4 +68,23 @@ func (k *keychainStore) Clear(_ context.Context) error {
 		return nil
 	}
 	return err
+}
+
+func formatKeychainSaveCommand(account, service string, data []byte) string {
+	return fmt.Sprintf("add-generic-password -U -a %s -s %s -X %s\n",
+		account, service, hex.EncodeToString(data))
+}
+
+func decodeKeychainPayload(raw string) (*Session, error) {
+	if raw == "" {
+		return nil, errors.New("empty keychain payload")
+	}
+	if sess, err := unmarshalSession([]byte(raw)); err == nil {
+		return sess, nil
+	}
+	decoded, err := hex.DecodeString(raw)
+	if err != nil {
+		return nil, err
+	}
+	return unmarshalSession(decoded)
 }

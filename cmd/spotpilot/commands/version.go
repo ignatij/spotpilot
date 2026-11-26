@@ -19,8 +19,9 @@ func newVersionCmd(info BuildInfo, flags *rootFlags) *cobra.Command {
 	return &cobra.Command{
 		Use:   "version",
 		Short: "Print the spotpilot version",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			r := renderer(flags)
+			r := renderer(cmd, flags)
 			msg := fmt.Sprintf("spotpilot %s (%s, %s)", info.Version, info.Commit, info.BuildDate)
 			env := output.Envelope{
 				OK:      true,

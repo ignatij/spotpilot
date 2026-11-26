@@ -51,7 +51,7 @@ func (p *cdpLoginPerformer) PerformLogin(ctx context.Context) (*app.Session, err
 		return nil, fmt.Errorf("opening Spotify login page: %w", err)
 	}
 
-	fmt.Println("Waiting for Spotify login... (sign in in the browser window, then wait)")
+	_, _ = fmt.Fprintln(os.Stderr, "Waiting for Spotify login... (sign in in the browser window, then wait)")
 
 	for {
 		cookies, err := p.spotifyCookies(browserCtx)
@@ -115,7 +115,7 @@ func launchLoginBrowser(parent context.Context, chromePath string) (context.Cont
 	if err := waitForChromeDevTools(parent, port, waitCh); err != nil {
 		cancelProc()
 		killProcessGroup(cmd.Process)
-		<-waitCh
+		drainWait(waitCh)
 		_ = os.RemoveAll(userDataDir)
 		return nil, nil, err
 	}
@@ -134,16 +134,22 @@ func launchLoginBrowser(parent context.Context, chromePath string) (context.Cont
 		killProcessGroup(cmd.Process)
 
 		select {
-		case <-waitCh:
+		case err := <-waitCh:
+			_ = err
 		case <-time.After(2 * time.Second):
 			killProcessGroup(cmd.Process)
-			<-waitCh
+			drainWait(waitCh)
 		}
 
 		_ = os.RemoveAll(userDataDir)
 	}
 
 	return browserCtx, cleanup, nil
+}
+
+func drainWait(ch <-chan error) {
+	err := <-ch
+	_ = err
 }
 
 func killProcessGroup(proc *os.Process) {
@@ -296,7 +302,7 @@ func waitForChromeDevTools(ctx context.Context, port int, waitCh <-chan error) e
 		case <-ctx.Done():
 			return fmt.Errorf("waiting for Chrome startup cancelled: %w", ctx.Err())
 		case err := <-waitCh:
-			return fmt.Errorf("Chrome exited before devtools became available: %w", err)
+			return fmt.Errorf("chrome exited before devtools became available: %w", err)
 		case <-timer.C:
 			return fmt.Errorf("timed out waiting for Chrome remote debugging endpoint")
 		case <-ticker.C:

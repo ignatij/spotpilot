@@ -63,7 +63,8 @@ Avoid creating `pkg/` unless the project has a deliberate need for a reusable pu
 - Default output should stay quiet; use `--verbose` and `--debug` for additional detail
 - Inject version, commit, and build date at build/release time and expose them through the `version` command
 - Use `-ldflags` for build metadata injection
-- Use stable exit codes and concise machine-parseable error messages
+- Use stable exit codes (`0` success/no-op, `1` error, `2` validation, `3` auth, `4` not_found) and concise machine-parseable error messages
+- Render CLI validation errors (unknown commands, bad flags/args, invalid config) through the same envelope on `stdout`
 - Initial error categories are `validation`, `auth`, and `not_found`
 - Treat no-op/idempotent outcomes as success with structured details, not as errors
 - Commands should follow `load config -> validate inputs -> run use case -> render result -> map error/exit code`
@@ -78,4 +79,4 @@ Avoid creating `pkg/` unless the project has a deliberate need for a reusable pu
 
 ## Credential Storage
 
-- Credentials are stored in the OS keychain (macOS Keychain / Linux secret-service) with a protected-file fallback when no keychain is available
+- Credentials are stored in the OS keychain (macOS Keychain via `security -i` / Linux secret-service via `secret-tool`, always passing secret payloads over `stdin` rather than `argv`) with a `0600` protected-file fallback when no keychain is available

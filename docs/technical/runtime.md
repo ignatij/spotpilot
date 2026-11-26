@@ -27,10 +27,11 @@
 
 ## External Process Interactions
 
-- Browser launch is required for Spotify OAuth login; use the OS default browser
-- Spotify desktop application may be running but is not directly controlled; interaction is through the Spotify Web API
+- Browser session import launches Chrome/Chromium with a temporary profile over a bounded localhost Chrome DevTools Protocol port; the OS default browser is used only for web-player playback fallback
+- Spotify desktop application may be running but is not directly controlled; interaction goes through Spotify's web-player endpoints
 - Keep browser-launch logic behind a port so tests can substitute it
-- Timeouts for OAuth callback and API calls should have conservative defaults and be configurable
+- Pass secrets to external credential helpers (`security -i` on macOS, `secret-tool` on Linux) over `stdin`, never on process command-line arguments (`argv`)
+- Timeouts for browser login, device discovery, and API calls have conservative bounded defaults and are configurable
 
 ## Runtime vs Output Responsibilities
 

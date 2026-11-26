@@ -8,12 +8,12 @@ import (
 
 func main() {
 	bi := buildInfo()
-	root := commands.NewRoot(commands.BuildInfo{
+	code := commands.Execute(commands.BuildInfo{
 		Version:   bi.Version,
 		Commit:    bi.Commit,
 		BuildDate: bi.BuildDate,
-	})
-	if err := root.Execute(); err != nil {
-		os.Exit(1)
+	}, os.Args[1:], os.Stdout, os.Stderr)
+	if code != 0 {
+		os.Exit(code)
 	}
 }

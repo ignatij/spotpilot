@@ -41,7 +41,7 @@ func (u *Login) Run(ctx context.Context, _ LoginInput) (*LoginResult, error) {
 
 	newSess, err := u.launcher.PerformLogin(ctx)
 	if err != nil {
-		return nil, err
+		return nil, &appError{cat: catAuth, err: err}
 	}
 	if err := u.store.Save(ctx, newSess); err != nil {
 		return nil, err
@@ -90,7 +90,7 @@ func (u *Play) Run(ctx context.Context, in PlayInput) (*PlayResult, error) {
 
 	match, err := u.spotify.Search(ctx, in.Query)
 	if err != nil {
-		return nil, err
+		return nil, wrapDomainError(err)
 	}
 	match = u.refineMatchForPlay(ctx, in.Query, match)
 	match = u.ensurePlayableMatch(ctx, in.Query, match)
@@ -132,7 +132,7 @@ func (u *Play) Run(ctx context.Context, in PlayInput) (*PlayResult, error) {
 				}
 			}
 		}
-		return nil, err
+		return nil, wrapDomainError(err)
 	}
 	if err := u.verifyRequestedPlayback(ctx, match); err != nil {
 		return nil, err
@@ -290,7 +290,7 @@ func (u *Play) resume(ctx context.Context) (*PlayResult, error) {
 		return nil, err
 	}
 	if err := u.spotify.Resume(ctx, device.ID); err != nil {
-		return nil, err
+		return nil, wrapDomainError(err)
 	}
 	return &PlayResult{Device: device, LoggedIn: !loginRes.AlreadyLoggedIn}, nil
 }
@@ -451,7 +451,7 @@ func (u *playbackUseCase) Run(ctx context.Context, _ PlaybackInput) (*PlaybackRe
 	}
 
 	if err := u.action(ctx, device.ID); err != nil {
-		return nil, err
+		return nil, wrapDomainError(err)
 	}
 	return &PlaybackResult{}, nil
 }
@@ -528,7 +528,7 @@ func (u *Status) Run(ctx context.Context, _ StatusInput) (*StatusResult, error) 
 
 	pb, err := u.spotify.CurrentPlayback(ctx)
 	if err != nil {
-		return nil, err
+		return nil, wrapDomainError(err)
 	}
 	return &StatusResult{LoggedIn: true, Playback: pb}, nil
 }

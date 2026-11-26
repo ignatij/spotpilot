@@ -36,6 +36,7 @@ type fakeSpotify struct {
 	searchResults map[string]*domain.MatchResult
 	devices       []domain.Device
 	playback      *domain.CurrentPlayback
+	playbackErr   error
 	playbacks     []*domain.CurrentPlayback
 	playErr       error
 	playedURI     string
@@ -60,6 +61,9 @@ func (f *fakeSpotify) Resume(_ context.Context, _ string) error   { return nil }
 func (f *fakeSpotify) Next(_ context.Context, _ string) error     { return nil }
 func (f *fakeSpotify) Previous(_ context.Context, _ string) error { return nil }
 func (f *fakeSpotify) CurrentPlayback(_ context.Context) (*domain.CurrentPlayback, error) {
+	if f.playbackErr != nil {
+		return nil, f.playbackErr
+	}
 	if len(f.playbacks) > 0 {
 		pb := f.playbacks[0]
 		if len(f.playbacks) > 1 {
@@ -312,4 +316,43 @@ func TestPrevious_NoDevice(t *testing.T) {
 	if _, err := uc.Run(context.Background(), app.PlaybackInput{}); err == nil {
 		t.Fatal("expected error when no device found")
 	}
+}
+
+func TestErrorCategories(t *testing.T) {
+	type categorized interface {
+		Category() string
+	}
+
+	assertCategory := func(t *testing.T, err error, want string) {
+		t.Helper()
+		if err == nil {
+			t.Fatalf("expected error with category %q, got nil", want)
+		}
+		var c categorized
+		if !errors.As(err, &c) {
+			t.Fatalf("error %v does not implement Category()", err)
+		}
+		if got := c.Category(); got != want {
+			t.Fatalf("category = %q, want %q", got, want)
+		}
+	}
+
+	t.Run("login failure is auth", func(t *testing.T) {
+		uc := app.NewLogin(&fakeStore{session: nil}, &fakeLoginPerformer{err: errors.New("timed out")})
+		_, err := uc.Run(context.Background(), app.LoginInput{})
+		assertCategory(t, err, "auth")
+	})
+
+	t.Run("status expired session is auth", func(t *testing.T) {
+		store := &fakeStore{session: &app.Session{Cookies: []app.Cookie{{Name: "sp_dc", Value: "expired"}}}}
+		uc := app.NewStatus(store, &fakeSpotify{playbackErr: domain.ErrNotLoggedIn})
+		_, err := uc.Run(context.Background(), app.StatusInput{})
+		assertCategory(t, err, "auth")
+	})
+
+	t.Run("play missing track is not_found", func(t *testing.T) {
+		uc := app.NewPlay(app.NewLogin(loggedInStore(), &fakeLoginPerformer{}), &fakeSpotify{searchResult: nil}, localDevice(), &fakeAppLauncher{}, &fakeBrowserLauncher{})
+		_, err := uc.Run(context.Background(), app.PlayInput{Query: "nonexistent"})
+		assertCategory(t, err, "not_found")
+	})
 }

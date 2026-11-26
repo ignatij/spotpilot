@@ -32,24 +32,31 @@ func newStatusCmd(flags *rootFlags, cfgFor func() (config.Config, error)) *cobra
 	return &cobra.Command{
 		Use:   "status",
 		Short: "Show current Spotify playback status",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, err := cfgFor()
 			if err != nil {
-				return runErr(flags, "status", err)
+				return cmdErr("status", err)
 			}
 
 			d, err := buildDeps(cfg)
 			if err != nil {
-				return runErr(flags, "status", err)
+				return cmdErr("status", err)
 			}
 
 			uc := app.NewStatus(d.store, d.spotify)
 			res, err := uc.Run(cmd.Context(), app.StatusInput{})
 			if err != nil {
-				return runErr(flags, "status", err)
+				return cmdErr("status", err)
+			}
+			if !res.LoggedIn {
+				return cmdErr("status", &output.AppError{
+					Cat:     output.CategoryAuth,
+					Message: "Not logged in",
+				})
 			}
 
-			return renderer(flags).Render(buildStatusEnvelope(res))
+			return renderer(cmd, flags).Render(buildStatusEnvelope(res))
 		},
 	}
 }

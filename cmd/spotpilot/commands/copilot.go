@@ -40,12 +40,13 @@ func newCopilotSetupCmd(flags *rootFlags) *cobra.Command {
 	return &cobra.Command{
 		Use:   "setup",
 		Short: "Inject spotpilot tool preferences into ~/.copilot/copilot-instructions.md",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			r := renderer(flags)
+			r := renderer(cmd, flags)
 
 			home, err := os.UserHomeDir()
 			if err != nil {
-				return fmt.Errorf("cannot determine home directory: %w", err)
+				return cmdErr("copilot setup", fmt.Errorf("cannot determine home directory: %w", err))
 			}
 
 			instructionsFile := filepath.Join(home, copilotInstructionsPath)
@@ -60,7 +61,7 @@ func newCopilotSetupCmd(flags *rootFlags) *cobra.Command {
 				block:         copilotToolBlock,
 			})
 			if err != nil {
-				return err
+				return cmdErr("copilot setup", err)
 			}
 
 			env := output.Envelope{

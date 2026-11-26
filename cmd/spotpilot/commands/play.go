@@ -27,12 +27,12 @@ func newPlayCmd(flags *rootFlags, cfgFor func() (config.Config, error)) *cobra.C
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, err := cfgFor()
 			if err != nil {
-				return runErr(flags, "play", err)
+				return cmdErr("play", err)
 			}
 
 			deps, err := buildDeps(cfg)
 			if err != nil {
-				return runErr(flags, "play", err)
+				return cmdErr("play", err)
 			}
 
 			ctx := cmd.Context()
@@ -49,10 +49,10 @@ func newPlayCmd(flags *rootFlags, cfgFor func() (config.Config, error)) *cobra.C
 
 			res, err := playUC.Run(ctx, app.PlayInput{Query: query})
 			if err != nil {
-				return runErr(flags, "play", err)
+				return cmdErr("play", err)
 			}
 
-			r := renderer(flags)
+			r := renderer(cmd, flags)
 			var pr playResult
 			var msg string
 			if res.Match != nil {
