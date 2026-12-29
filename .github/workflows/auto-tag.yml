@@ -13,11 +13,13 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.workflow_run.head_sha }}
           fetch-depth: 0
-          token: ${{ secrets.PAT_TOKEN }}
 
       - name: Compute next version
         id: version
@@ -58,3 +60,12 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git tag "$NEXT_TAG"
           git push origin "$NEXT_TAG"
+
+  release:
+    needs: tag
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.tag.outputs.tag }}
+    secrets: inherit
