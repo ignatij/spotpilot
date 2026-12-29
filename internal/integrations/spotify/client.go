@@ -22,7 +22,6 @@ const (
 	defaultRateLimitRetries  = 1
 	defaultMaxRetryAfter     = 5 * time.Second
 	playlistRateLimitRetries = 3
-	playlistMaxRetryAfter    = 30 * time.Second
 	defaultMissingRetryAfter = 1 * time.Second
 )
 
@@ -89,10 +88,10 @@ func (c *Client) invalidateToken() {
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body string) (*http.Response, error) {
-	return c.doWithRetry(ctx, method, path, body, defaultRateLimitRetries, defaultMaxRetryAfter)
+	return c.doWithRetry(ctx, method, path, body, defaultRateLimitRetries)
 }
 
-func (c *Client) doWithRetry(ctx context.Context, method, path string, body string, maxRateLimitRetries int, maxRetryAfter time.Duration) (*http.Response, error) {
+func (c *Client) doWithRetry(ctx context.Context, method, path string, body string, maxRateLimitRetries int) (*http.Response, error) {
 	refreshedAuth := false
 	rateLimitAttempts := 0
 
@@ -142,7 +141,7 @@ func (c *Client) doWithRetry(ctx context.Context, method, path string, body stri
 				}
 				retryAfter = defaultMissingRetryAfter
 			}
-			if retryAfter > maxRetryAfter {
+			if retryAfter > defaultMaxRetryAfter {
 				return resp, nil
 			}
 			rateLimitAttempts++
@@ -561,7 +560,6 @@ func (c *Client) CreatePlaylist(ctx context.Context, name, description string, p
 		"/me/playlists",
 		string(payload),
 		playlistRateLimitRetries,
-		playlistMaxRetryAfter,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("spotify create playlist: %w", err)
@@ -580,7 +578,6 @@ func (c *Client) CreatePlaylist(ctx context.Context, name, description string, p
 			fmt.Sprintf("/users/%s/playlists", url.PathEscape(userID)),
 			string(payload),
 			playlistRateLimitRetries,
-			playlistMaxRetryAfter,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("spotify create playlist: %w", err)
@@ -631,7 +628,6 @@ func (c *Client) AddPlaylistTracks(ctx context.Context, playlistID string, uris 
 		fmt.Sprintf("/playlists/%s/items", escapedID),
 		string(payload),
 		playlistRateLimitRetries,
-		playlistMaxRetryAfter,
 	)
 	if err != nil {
 		return fmt.Errorf("spotify add playlist tracks: %w", err)
@@ -646,7 +642,6 @@ func (c *Client) AddPlaylistTracks(ctx context.Context, playlistID string, uris 
 			fmt.Sprintf("/playlists/%s/tracks", escapedID),
 			string(payload),
 			playlistRateLimitRetries,
-			playlistMaxRetryAfter,
 		)
 		if err != nil {
 			return fmt.Errorf("spotify add playlist tracks: %w", err)
@@ -664,7 +659,7 @@ func (c *Client) AddPlaylistTracks(ctx context.Context, playlistID string, uris 
 }
 
 func (c *Client) currentUserID(ctx context.Context) (string, error) {
-	resp, err := c.doWithRetry(ctx, http.MethodGet, "/me", "", playlistRateLimitRetries, playlistMaxRetryAfter)
+	resp, err := c.doWithRetry(ctx, http.MethodGet, "/me", "", playlistRateLimitRetries)
 	if err != nil {
 		return "", err
 	}

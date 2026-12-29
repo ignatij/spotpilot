@@ -29,21 +29,27 @@ import (
 )
 
 const (
-	connectStateBase   = "https://gue1-spclient.spotify.com/connect-state/v1"
-	trackPlaybackBase  = "https://gue1-spclient.spotify.com/track-playback/v1"
-	dealerURL          = "wss://dealer.spotify.com/"
-	connectionTTL      = 10 * time.Minute
-	maxWebRetryAfter   = 2 * time.Second
-	defaultAppPlatform = "WebPlayer"
-	connectDeviceName  = "spotpilot"
-	connectDeviceModel = "web_player"
-	connectVersionEnv  = "SPOTPILOT_CONNECT_VERSION"
+	connectStateBase           = "https://gue1-spclient.spotify.com/connect-state/v1"
+	trackPlaybackBase          = "https://gue1-spclient.spotify.com/track-playback/v1"
+	spclientPlaylistBase       = "https://spclient.wg.spotify.com/playlist/v2"
+	spclientPlaylistPermBase   = "https://spclient.wg.spotify.com/playlist-permission/v1"
+	pathfinderQueryURL         = "https://api-partner.spotify.com/pathfinder/v2/query"
+	pathfinderSearchTracksHash = "bc1ca2fcd0ba1013a0fc88e6cc4f190af501851e3dafd3e1ef85840297694428"
+	pathfinderSearchHashEnv    = "SPOTPILOT_PATHFINDER_SEARCH_TRACKS_HASH"
+	dealerURL                  = "wss://dealer.spotify.com/"
+	connectionTTL              = 10 * time.Minute
+	maxWebRetryAfter           = 2 * time.Second
+	defaultAppPlatform         = "WebPlayer"
+	connectDeviceName          = "spotpilot"
+	connectDeviceModel         = "web_player"
+	connectVersionEnv          = "SPOTPILOT_CONNECT_VERSION"
 )
 
 type HybridClient struct {
 	web                  *Client
 	connect              *ConnectClient
 	webSearchRateLimited atomic.Bool
+	webWriteRateLimited  atomic.Bool
 }
 
 type ConnectClient struct {
@@ -258,41 +264,474 @@ func (c *HybridClient) SearchTracks(ctx context.Context, query string, limit int
 	return nil, fmt.Errorf("spotify hybrid track search: connect=%w", connectErr)
 }
 
-// CreatePlaylist creates a new playlist via the Spotify Web API.
+// CreatePlaylist creates a new playlist, trying the public Spotify Web API first
+// and failing over to Spotify's internal spclient playlist service when rate-limited.
 func (c *HybridClient) CreatePlaylist(ctx context.Context, name, description string, public bool) (*domain.Playlist, error) {
-	return c.web.CreatePlaylist(ctx, name, description, public)
+	var webErr error
+	if !c.webWriteRateLimited.Load() {
+		pl, err := c.web.CreatePlaylist(ctx, name, description, public)
+		if err == nil {
+			return pl, nil
+		}
+		if errors.Is(err, domain.ErrNotLoggedIn) {
+			return nil, err
+		}
+		if isRateLimitedError(err) {
+			c.webWriteRateLimited.Store(true)
+		}
+		webErr = err
+		c.web.debug.printf("hybrid create playlist web error: %v", webErr)
+	}
+
+	pl, connectErr := c.connect.CreatePlaylist(ctx, name, description, public)
+	if connectErr == nil {
+		return pl, nil
+	}
+	if webErr != nil {
+		return nil, fmt.Errorf("spotify hybrid create playlist: web=%v connect=%w", webErr, connectErr)
+	}
+	return nil, fmt.Errorf("spotify hybrid create playlist: connect=%w", connectErr)
 }
 
-// AddPlaylistTracks appends track URIs to a playlist via the Spotify Web API.
+// AddPlaylistTracks appends track URIs to a playlist, trying the public Spotify
+// Web API first and failing over to Spotify's internal spclient playlist service
+// when rate-limited.
 func (c *HybridClient) AddPlaylistTracks(ctx context.Context, playlistID string, uris []string) error {
-	return c.web.AddPlaylistTracks(ctx, playlistID, uris)
+	if len(uris) == 0 {
+		return nil
+	}
+	var webErr error
+	if !c.webWriteRateLimited.Load() {
+		err := c.web.AddPlaylistTracks(ctx, playlistID, uris)
+		if err == nil {
+			return nil
+		}
+		if errors.Is(err, domain.ErrNotLoggedIn) {
+			return err
+		}
+		if isRateLimitedError(err) {
+			c.webWriteRateLimited.Store(true)
+		}
+		webErr = err
+		c.web.debug.printf("hybrid add playlist tracks web error: %v", webErr)
+	}
+
+	connectErr := c.connect.AddPlaylistTracks(ctx, playlistID, uris)
+	if connectErr == nil {
+		return nil
+	}
+	if webErr != nil {
+		return fmt.Errorf("spotify hybrid add playlist tracks: web=%v connect=%w", webErr, connectErr)
+	}
+	return fmt.Errorf("spotify hybrid add playlist tracks: connect=%w", connectErr)
 }
 
-// SearchTracks queries Spotify's internal SearchView endpoint for up to limit tracks.
+// SearchTracks queries Spotify's internal Pathfinder GraphQL API for up to limit
+// candidate tracks, falling back to SearchView if Pathfinder is unavailable.
 func (c *ConnectClient) SearchTracks(ctx context.Context, query string, limit int) ([]domain.Track, error) {
 	if limit <= 0 {
 		limit = searchResultLimit
 	}
-	payload, err := c.searchViewPayload(ctx, query, limit)
-	if err != nil {
-		return nil, fmt.Errorf("spotify connect track search: %w", err)
+	cleanQuery := sanitizeSearchViewQuery(query)
+	tracks, pfErr := c.searchTracksViaPathfinder(ctx, cleanQuery, limit)
+	if pfErr == nil {
+		return tracks, nil
+	}
+	if errors.Is(pfErr, domain.ErrNotLoggedIn) {
+		return nil, pfErr
+	}
+	c.debug.printf("connect searchTracks pathfinder failed for query=%q: %v", cleanQuery, pfErr)
+
+	payload, svErr := c.searchViewPayload(ctx, cleanQuery, limit)
+	if svErr != nil {
+		return nil, fmt.Errorf("spotify connect track search: pathfinder=%v searchview=%w", pfErr, svErr)
 	}
 	return tracksFromSearchviewPayload(payload, limit), nil
+}
+
+func (c *ConnectClient) searchTracksViaPathfinder(ctx context.Context, query string, limit int) ([]domain.Track, error) {
+	hash := strings.TrimSpace(os.Getenv(pathfinderSearchHashEnv))
+	if hash == "" {
+		hash = pathfinderSearchTracksHash
+	}
+	body := map[string]any{
+		"variables": map[string]any{
+			"searchTerm":                    query,
+			"offset":                        0,
+			"limit":                         limit,
+			"numberOfTopResults":            limit,
+			"includeAudiobooks":             false,
+			"includeArtistHasConcertsField": false,
+			"includePreReleases":            false,
+			"includeLocalConcertsField":     false,
+		},
+		"operationName": "searchTracks",
+		"extensions": map[string]any{
+			"persistedQuery": map[string]any{
+				"version":    1,
+				"sha256Hash": hash,
+			},
+		},
+	}
+
+	raw, err := c.doInternalJSON(ctx, http.MethodPost, pathfinderQueryURL, body)
+	if err != nil {
+		return nil, fmt.Errorf("spotify pathfinder searchTracks: %w", err)
+	}
+	c.debug.dumpJSON(fmt.Sprintf("pathfinder searchTracks response for query %q", query), json.RawMessage(raw))
+	return tracksFromPathfinderPayload(raw, limit)
+}
+
+func tracksFromPathfinderPayload(raw []byte, limit int) ([]domain.Track, error) {
+	var resp struct {
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+		Data struct {
+			SearchV2 struct {
+				TracksV2 struct {
+					Items []struct {
+						Item struct {
+							Data struct {
+								URI          string `json:"uri"`
+								Name         string `json:"name"`
+								AlbumOfTrack struct {
+									Name string `json:"name"`
+								} `json:"albumOfTrack"`
+								Artists struct {
+									Items []struct {
+										Profile struct {
+											Name string `json:"name"`
+										} `json:"profile"`
+									} `json:"items"`
+								} `json:"artists"`
+							} `json:"data"`
+						} `json:"item"`
+					} `json:"items"`
+				} `json:"tracksV2"`
+			} `json:"searchV2"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, fmt.Errorf("decoding pathfinder searchTracks response: %w", err)
+	}
+	if len(resp.Errors) > 0 && len(resp.Data.SearchV2.TracksV2.Items) == 0 {
+		return nil, fmt.Errorf("pathfinder graphql error: %s", resp.Errors[0].Message)
+	}
+
+	tracks := make([]domain.Track, 0, len(resp.Data.SearchV2.TracksV2.Items))
+	for _, entry := range resp.Data.SearchV2.TracksV2.Items {
+		if limit > 0 && len(tracks) >= limit {
+			break
+		}
+		d := entry.Item.Data
+		if !strings.HasPrefix(d.URI, "spotify:track:") {
+			continue
+		}
+		artists := make([]string, 0, len(d.Artists.Items))
+		for _, a := range d.Artists.Items {
+			if name := strings.TrimSpace(a.Profile.Name); name != "" {
+				artists = append(artists, name)
+			}
+		}
+		primary := ""
+		if len(artists) > 0 {
+			primary = artists[0]
+		}
+		tracks = append(tracks, domain.Track{
+			URI:     d.URI,
+			Title:   d.Name,
+			Artist:  primary,
+			Artists: artists,
+			Album:   d.AlbumOfTrack.Name,
+		})
+	}
+	return tracks, nil
+}
+
+// CreatePlaylist creates a playlist via Spotify's internal spclient playlist v2
+// service, sets its visibility, and files it into the user's library rootlist.
+func (c *ConnectClient) CreatePlaylist(ctx context.Context, name, description string, public bool) (*domain.Playlist, error) {
+	values := map[string]any{
+		"name": name,
+	}
+	if description != "" {
+		values["description"] = description
+	}
+	createPayload := map[string]any{
+		"ops": []map[string]any{
+			{
+				"kind": "UPDATE_LIST_ATTRIBUTES",
+				"updateListAttributes": map[string]any{
+					"newAttributes": map[string]any{
+						"values": values,
+					},
+				},
+			},
+		},
+	}
+
+	raw, err := c.doInternalJSON(ctx, http.MethodPost, spclientPlaylistBase+"/playlist", createPayload)
+	if err != nil {
+		return nil, fmt.Errorf("spclient create playlist: %w", err)
+	}
+
+	var created struct {
+		URI string `json:"uri"`
+	}
+	if err := json.Unmarshal(raw, &created); err != nil {
+		return nil, fmt.Errorf("decoding spclient create playlist response: %w", err)
+	}
+	_, playlistID, ok := spotifyURITypeAndID(created.URI)
+	if !ok {
+		return nil, fmt.Errorf("spclient create playlist returned invalid uri %q", created.URI)
+	}
+
+	// Set playlist visibility (private = BLOCKED, public = VIEWER).
+	permLevel := "BLOCKED"
+	if public {
+		permLevel = "VIEWER"
+	}
+	permEndpoint := fmt.Sprintf("%s/playlist/%s/permission/base", spclientPlaylistPermBase, url.PathEscape(playlistID))
+	if _, err := c.doInternalJSON(ctx, http.MethodPost, permEndpoint, map[string]any{"permission_level": permLevel}); err != nil {
+		c.debug.printf("spclient set playlist permission warning for %s: %v", playlistID, err)
+	}
+
+	// Read ownerUsername from the newly created playlist and file it into the
+	// user's rootlist so it appears in their Spotify library sidebar.
+	metaRaw, err := c.doInternalJSON(ctx, http.MethodGet, fmt.Sprintf("%s/playlist/%s", spclientPlaylistBase, url.PathEscape(playlistID)), nil)
+	if err != nil {
+		return nil, fmt.Errorf("spclient fetch playlist metadata: %w", err)
+	}
+	var meta struct {
+		OwnerUsername string `json:"ownerUsername"`
+	}
+	if err := json.Unmarshal(metaRaw, &meta); err != nil {
+		return nil, fmt.Errorf("decoding spclient playlist metadata: %w", err)
+	}
+	if strings.TrimSpace(meta.OwnerUsername) != "" {
+		rootlistEndpoint := fmt.Sprintf("%s/user/%s/rootlist/changes", spclientPlaylistBase, url.PathEscape(meta.OwnerUsername))
+		rootlistPayload := map[string]any{
+			"deltas": []map[string]any{
+				{
+					"ops": []map[string]any{
+						{
+							"kind": "ADD",
+							"add": map[string]any{
+								"addFirst": true,
+								"items": []map[string]any{
+									{"uri": created.URI},
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+		if _, err := c.doInternalJSON(ctx, http.MethodPost, rootlistEndpoint, rootlistPayload); err != nil {
+			return nil, fmt.Errorf("spclient add playlist to library: %w", err)
+		}
+	}
+
+	return &domain.Playlist{
+		ID:          playlistID,
+		Name:        name,
+		Description: description,
+		Public:      public,
+		URI:         created.URI,
+		URL:         fmt.Sprintf("https://open.spotify.com/playlist/%s", playlistID),
+	}, nil
+}
+
+// AddPlaylistTracks appends track URIs to a playlist via Spotify's internal
+// spclient playlist v2 changes endpoint.
+func (c *ConnectClient) AddPlaylistTracks(ctx context.Context, playlistID string, uris []string) error {
+	if len(uris) == 0 {
+		return nil
+	}
+	items := make([]map[string]any, 0, len(uris))
+	for _, uri := range uris {
+		if trimmed := strings.TrimSpace(uri); trimmed != "" {
+			items = append(items, map[string]any{"uri": trimmed})
+		}
+	}
+	if len(items) == 0 {
+		return nil
+	}
+
+	payload := map[string]any{
+		"deltas": []map[string]any{
+			{
+				"ops": []map[string]any{
+					{
+						"kind": "ADD",
+						"add": map[string]any{
+							"addLast": true,
+							"items":   items,
+						},
+					},
+				},
+			},
+		},
+	}
+	endpoint := fmt.Sprintf("%s/playlist/%s/changes", spclientPlaylistBase, url.PathEscape(strings.TrimSpace(playlistID)))
+	if _, err := c.doInternalJSON(ctx, http.MethodPost, endpoint, payload); err != nil {
+		return fmt.Errorf("spclient add playlist tracks: %w", err)
+	}
+	return nil
+}
+
+// doInternalJSON executes an authenticated JSON request against Spotify's
+// internal web-player endpoints (Pathfinder / spclient) with one-shot 401
+// token refresh and bounded 429 Retry-After handling.
+func (c *ConnectClient) doInternalJSON(ctx context.Context, method, endpoint string, payload any) ([]byte, error) {
+	var bodyBytes []byte
+	if payload != nil {
+		var err error
+		bodyBytes, err = json.Marshal(payload)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	refreshedAuth := false
+	rateLimitAttempts := 0
+
+	for {
+		auth, err := c.session.auth(ctx)
+		if err != nil {
+			return nil, err
+		}
+
+		var bodyReader io.Reader
+		if bodyBytes != nil {
+			bodyReader = bytes.NewReader(bodyBytes)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, endpoint, bodyReader)
+		if err != nil {
+			return nil, err
+		}
+
+		version := auth.ClientVersion
+		if version == "" {
+			version = connectVersionFor(auth)
+		}
+		contentType := ""
+		if bodyBytes != nil {
+			contentType = "application/json"
+		}
+		applyRequestHeaders(req, requestHeaders{
+			AccessToken:   auth.AccessToken,
+			ClientToken:   auth.ClientToken,
+			ClientVersion: version,
+			Accept:        "application/json",
+			ContentType:   contentType,
+			Language:      "en-US,en;q=0.9",
+			AppPlatform:   defaultAppPlatform,
+		})
+
+		resp, err := c.http.Do(req)
+		if err != nil {
+			return nil, err
+		}
+
+		if resp.StatusCode == http.StatusUnauthorized && !refreshedAuth {
+			refreshedAuth = true
+			_ = resp.Body.Close()
+			c.session.invalidateToken()
+			continue
+		}
+
+		if resp.StatusCode == http.StatusTooManyRequests && rateLimitAttempts < playlistRateLimitRetries {
+			retryAfter, ok := retryAfterDuration(resp)
+			if !ok || retryAfter <= 0 {
+				retryAfter = defaultMissingRetryAfter
+			}
+			if retryAfter <= 30*time.Second {
+				rateLimitAttempts++
+				_ = resp.Body.Close()
+				if err := sleepWithContext(ctx, retryAfter); err != nil {
+					return nil, err
+				}
+				continue
+			}
+		}
+
+		raw, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			c.debug.printf("internal request non-2xx method=%s url=%s status=%d body=%s", method, endpoint, resp.StatusCode, strings.TrimSpace(string(raw)))
+			return nil, apiError(resp)
+		}
+		if readErr != nil {
+			return nil, readErr
+		}
+		return raw, nil
+	}
+}
+
+var reSearchFieldFilter = regexp.MustCompile(`(?i)\b(track|artist|album):(?:"([^"]*)"|(\S+))`)
+
+// sanitizeSearchViewQuery converts Spotify Web API field-filter queries like
+// `track:"Everlost (Part II)" artist:"In Flames"` into a plain search string
+// accepted by Spotify's internal SearchView path endpoint.
+func sanitizeSearchViewQuery(query string) string {
+	matches := reSearchFieldFilter.FindAllStringSubmatch(query, -1)
+	if len(matches) == 0 {
+		return strings.TrimSpace(strings.ReplaceAll(query, `"`, ""))
+	}
+	var artist, track, album string
+	for _, m := range matches {
+		val := strings.TrimSpace(m[2])
+		if val == "" {
+			val = strings.TrimSpace(m[3])
+		}
+		switch strings.ToLower(m[1]) {
+		case "artist":
+			artist = val
+		case "track":
+			track = val
+		case "album":
+			album = val
+		}
+	}
+	parts := make([]string, 0, 3)
+	if artist != "" {
+		parts = append(parts, artist)
+	}
+	if track != "" {
+		parts = append(parts, track)
+	}
+	if album != "" {
+		parts = append(parts, album)
+	}
+	if len(parts) > 0 {
+		return strings.Join(parts, " ")
+	}
+	return strings.TrimSpace(strings.ReplaceAll(query, `"`, ""))
 }
 
 func (c *ConnectClient) Search(ctx context.Context, query string) (*domain.MatchResult, error) {
 	c.debug.printf("connect search start query=%q", query)
 	match, err := c.searchViaSearchView(ctx, query)
+	if err == nil && match != nil {
+		c.debug.printf("connect search searchview matched type=%s uri=%s", match.Type, match.PlaybackURI())
+		return match, nil
+	}
 	if err != nil {
 		c.debug.printf("connect search searchview failed for query=%q: %v", query, err)
-		return nil, fmt.Errorf("spotify connect search: %w", err)
 	}
-	if match != nil {
-		c.debug.printf("connect search searchview matched type=%s uri=%s", match.Type, match.PlaybackURI())
-	} else {
-		c.debug.printf("connect search searchview returned nil match for query=%q", query)
+
+	tracks, pfErr := c.searchTracksViaPathfinder(ctx, sanitizeSearchViewQuery(query), 1)
+	if pfErr == nil && len(tracks) > 0 {
+		top := tracks[0]
+		c.debug.printf("connect search pathfinder matched track uri=%s", top.URI)
+		return &domain.MatchResult{Type: domain.MatchTypeTrack, Track: &top}, nil
 	}
-	return match, nil
+	if err != nil {
+		return nil, fmt.Errorf("spotify connect search: searchview=%v pathfinder=%w", err, pfErr)
+	}
+	return nil, nil
 }
 
 func (c *ConnectClient) searchViaSearchView(ctx context.Context, query string) (*domain.MatchResult, error) {
@@ -341,6 +780,8 @@ func (c *ConnectClient) searchViewPayload(ctx context.Context, query string, lim
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
+			rawBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+			c.debug.printf("searchview non-200 url=%s status=%d body=%s", req.URL.String(), resp.StatusCode, strings.TrimSpace(string(rawBody)))
 			err := apiError(resp)
 			_ = resp.Body.Close()
 			return nil, fmt.Errorf("spotify searchview: %w", err)

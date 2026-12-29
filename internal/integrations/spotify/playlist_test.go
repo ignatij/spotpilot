@@ -373,21 +373,35 @@ func TestHybridSearchTracks_StickyFailoverOn429(t *testing.T) {
 	}
 
 	connectHTTP := &http.Client{
-		Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			connectCalls++
-			return jsonResponse(http.StatusOK, map[string]any{
-				"results": map[string]any{
-					"tracks": map[string]any{
-						"hits": []any{
-							map[string]any{
-								"uri":     "spotify:track:sv1",
-								"name":    "Yellow",
-								"artists": []any{map[string]any{"name": "Coldplay"}},
+			if r.URL.Host == "api-partner.spotify.com" {
+				return jsonResponse(http.StatusOK, map[string]any{
+					"data": map[string]any{
+						"searchV2": map[string]any{
+							"tracksV2": map[string]any{
+								"items": []any{
+									map[string]any{
+										"item": map[string]any{
+											"data": map[string]any{
+												"uri":          "spotify:track:pf1",
+												"name":         "Yellow",
+												"albumOfTrack": map[string]any{"name": "Parachutes"},
+												"artists": map[string]any{
+													"items": []any{
+														map[string]any{"profile": map[string]any{"name": "Coldplay"}},
+													},
+												},
+											},
+										},
+									},
+								},
 							},
 						},
 					},
-				},
-			}, nil), nil
+				}, nil), nil
+			}
+			return jsonResponse(http.StatusBadRequest, ``, nil), nil
 		}),
 	}
 	connectClient := &ConnectClient{
@@ -397,7 +411,7 @@ func TestHybridSearchTracks_StickyFailoverOn429(t *testing.T) {
 			token:           Token{AccessToken: "tok", ExpiresAt: time.Now().Add(time.Hour)},
 			clientToken:     "ctok",
 			clientTokenTill: time.Now().Add(time.Hour),
-			clientVersion:   "1.0.0",
+			clientVersion:   "1.3.17.472",
 			deviceID:        "dev-1",
 		},
 	}
@@ -409,7 +423,7 @@ func TestHybridSearchTracks_StickyFailoverOn429(t *testing.T) {
 		if err != nil {
 			t.Fatalf("HybridClient.SearchTracks failed: %v", err)
 		}
-		if len(tracks) != 1 || tracks[0].URI != "spotify:track:sv1" {
+		if len(tracks) != 1 || tracks[0].URI != "spotify:track:pf1" || tracks[0].Album != "Parachutes" {
 			t.Fatalf("unexpected tracks: %+v", tracks)
 		}
 	}
@@ -419,5 +433,99 @@ func TestHybridSearchTracks_StickyFailoverOn429(t *testing.T) {
 	}
 	if connectCalls != 3 {
 		t.Errorf("connectCalls = %d, want 3", connectCalls)
+	}
+}
+
+func TestSanitizeSearchViewQuery(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{`track:"Everlost (Part II)" artist:"In Flames"`, "In Flames Everlost (Part II)"},
+		{`track:Yellow artist:Coldplay`, "Coldplay Yellow"},
+		{`In Flames Acoustic Medley`, "In Flames Acoustic Medley"},
+	}
+	for _, tc := range tests {
+		if got := sanitizeSearchViewQuery(tc.in); got != tc.want {
+			t.Errorf("sanitizeSearchViewQuery(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestConnectClient_CreateAndAddPlaylistTracksViaSpclient(t *testing.T) {
+	t.Parallel()
+
+	var seenRequests []string
+	var permLevel string
+	var addedItems int
+
+	connectHTTP := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			seenRequests = append(seenRequests, r.Method+" "+r.URL.Path)
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/playlist/v2/playlist":
+				return jsonResponse(http.StatusOK, `{"uri":"spotify:playlist:sp123","revision":"rev1"}`, nil), nil
+			case r.Method == http.MethodPost && r.URL.Path == "/playlist-permission/v1/playlist/sp123/permission/base":
+				var body map[string]string
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				permLevel = body["permission_level"]
+				return jsonResponse(http.StatusOK, `{"resultingPermission":{"permissionLevel":"BLOCKED"}}`, nil), nil
+			case r.Method == http.MethodGet && r.URL.Path == "/playlist/v2/playlist/sp123":
+				return jsonResponse(http.StatusOK, `{"ownerUsername":"ignatij"}`, nil), nil
+			case r.Method == http.MethodPost && r.URL.Path == "/playlist/v2/user/ignatij/rootlist/changes":
+				return jsonResponse(http.StatusOK, `{"revision":"rev2"}`, nil), nil
+			case r.Method == http.MethodPost && r.URL.Path == "/playlist/v2/playlist/sp123/changes":
+				var body struct {
+					Deltas []struct {
+						Ops []struct {
+							Add struct {
+								Items []map[string]string `json:"items"`
+							} `json:"add"`
+						} `json:"ops"`
+					} `json:"deltas"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				if len(body.Deltas) > 0 && len(body.Deltas[0].Ops) > 0 {
+					addedItems = len(body.Deltas[0].Ops[0].Add.Items)
+				}
+				return jsonResponse(http.StatusOK, `{"revision":"rev3"}`, nil), nil
+			default:
+				return jsonResponse(http.StatusNotFound, `{}`, nil), nil
+			}
+		}),
+	}
+
+	cc := &ConnectClient{
+		http: connectHTTP,
+		session: &connectSession{
+			token:           Token{AccessToken: "tok", ExpiresAt: time.Now().Add(time.Hour)},
+			clientToken:     "ctok",
+			clientTokenTill: time.Now().Add(time.Hour),
+			clientVersion:   "1.3.17.472",
+			deviceID:        "dev-1",
+		},
+	}
+
+	pl, err := cc.CreatePlaylist(context.Background(), "In Flames Favorites", "Top tracks", false)
+	if err != nil {
+		t.Fatalf("CreatePlaylist failed: %v", err)
+	}
+	if pl.ID != "sp123" || pl.URL != "https://open.spotify.com/playlist/sp123" || pl.Public {
+		t.Fatalf("unexpected playlist: %+v", pl)
+	}
+	if permLevel != "BLOCKED" {
+		t.Errorf("permission_level = %q, want BLOCKED for private playlist", permLevel)
+	}
+
+	if err := cc.AddPlaylistTracks(context.Background(), pl.ID, []string{"spotify:track:1", "spotify:track:2"}); err != nil {
+		t.Fatalf("AddPlaylistTracks failed: %v", err)
+	}
+	if addedItems != 2 {
+		t.Errorf("addedItems = %d, want 2", addedItems)
+	}
+	if len(seenRequests) != 5 {
+		t.Errorf("seenRequests = %v, want 5 requests", seenRequests)
 	}
 }
