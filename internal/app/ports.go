@@ -19,6 +19,14 @@ type SpotifyClient interface {
 	ListDevices(ctx context.Context) ([]domain.Device, error)
 }
 
+// PlaylistClient is the consumer-owned port for Spotify track search and
+// playlist creation operations.
+type PlaylistClient interface {
+	SearchTracks(ctx context.Context, query string, limit int) ([]domain.Track, error)
+	CreatePlaylist(ctx context.Context, name, description string, public bool) (*domain.Playlist, error)
+	AddPlaylistTracks(ctx context.Context, playlistID string, uris []string) error
+}
+
 // SessionStore is the consumer-owned port for session/credential persistence.
 type SessionStore interface {
 	// Load returns (nil, nil) when no session exists yet.

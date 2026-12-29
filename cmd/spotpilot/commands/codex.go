@@ -20,6 +20,8 @@ const codexToolBlock = `
   - ` + "`spotpilot play <song_name>`" + `
   - ` + "`spotpilot pause`" + `
   - ` + "`spotpilot next`" + `
+  - ` + "`spotpilot playlist create --name \"<name>\" --file <tracks.txt> --dry-run`" + `
+  - ` + "`spotpilot playlist create --name \"<name>\" --uris \"spotify:track:...\" --yes`" + `
 `
 
 func newCodexCmd(flags *rootFlags) *cobra.Command {

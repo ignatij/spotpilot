@@ -16,8 +16,10 @@ import (
 	"os"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gobwas/ws"
@@ -39,8 +41,9 @@ const (
 )
 
 type HybridClient struct {
-	web     *Client
-	connect *ConnectClient
+	web                  *Client
+	connect              *ConnectClient
+	webSearchRateLimited atomic.Bool
 }
 
 type ConnectClient struct {
@@ -224,6 +227,59 @@ func (c *HybridClient) ListDevices(ctx context.Context) ([]domain.Device, error)
 	return c.web.ListDevices(ctx)
 }
 
+// SearchTracks searches Spotify for candidate tracks, preferring the public Web
+// API and failing over cleanly to Spotify's SearchView endpoint when rate-limited
+// or unavailable. Once public search returns 429, subsequent calls in the same
+// process skip straight to SearchView to avoid repeated stalls.
+func (c *HybridClient) SearchTracks(ctx context.Context, query string, limit int) ([]domain.Track, error) {
+	var webErr error
+	if !c.webSearchRateLimited.Load() {
+		tracks, err := c.web.SearchTracks(ctx, query, limit)
+		if err == nil {
+			return tracks, nil
+		}
+		if errors.Is(err, domain.ErrNotLoggedIn) {
+			return nil, err
+		}
+		if isRateLimitedError(err) {
+			c.webSearchRateLimited.Store(true)
+		}
+		webErr = err
+		c.web.debug.printf("hybrid track search web error for query=%q: %v", query, webErr)
+	}
+
+	connectTracks, connectErr := c.connect.SearchTracks(ctx, query, limit)
+	if connectErr == nil {
+		return connectTracks, nil
+	}
+	if webErr != nil {
+		return nil, fmt.Errorf("spotify hybrid track search: web=%v connect=%w", webErr, connectErr)
+	}
+	return nil, fmt.Errorf("spotify hybrid track search: connect=%w", connectErr)
+}
+
+// CreatePlaylist creates a new playlist via the Spotify Web API.
+func (c *HybridClient) CreatePlaylist(ctx context.Context, name, description string, public bool) (*domain.Playlist, error) {
+	return c.web.CreatePlaylist(ctx, name, description, public)
+}
+
+// AddPlaylistTracks appends track URIs to a playlist via the Spotify Web API.
+func (c *HybridClient) AddPlaylistTracks(ctx context.Context, playlistID string, uris []string) error {
+	return c.web.AddPlaylistTracks(ctx, playlistID, uris)
+}
+
+// SearchTracks queries Spotify's internal SearchView endpoint for up to limit tracks.
+func (c *ConnectClient) SearchTracks(ctx context.Context, query string, limit int) ([]domain.Track, error) {
+	if limit <= 0 {
+		limit = searchResultLimit
+	}
+	payload, err := c.searchViewPayload(ctx, query, limit)
+	if err != nil {
+		return nil, fmt.Errorf("spotify connect track search: %w", err)
+	}
+	return tracksFromSearchviewPayload(payload, limit), nil
+}
+
 func (c *ConnectClient) Search(ctx context.Context, query string) (*domain.MatchResult, error) {
 	c.debug.printf("connect search start query=%q", query)
 	match, err := c.searchViaSearchView(ctx, query)
@@ -240,47 +296,144 @@ func (c *ConnectClient) Search(ctx context.Context, query string) (*domain.Match
 }
 
 func (c *ConnectClient) searchViaSearchView(ctx context.Context, query string) (*domain.MatchResult, error) {
-	auth, err := c.session.auth(ctx)
+	payload, err := c.searchViewPayload(ctx, query, 1)
 	if err != nil {
 		return nil, err
 	}
-
-	endpoint := "https://spclient.wg.spotify.com/searchview/km/v4/search/" + url.PathEscape(query)
-	params := url.Values{}
-	params.Set("entityVersion", "2")
-	params.Set("limit", "1")
-	params.Set("imageSize", "small")
-	params.Set("country", "from_token")
-	params.Set("locale", "en")
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"?"+params.Encode(), nil)
-	if err != nil {
-		return nil, fmt.Errorf("spotify searchview: %w", err)
-	}
-	applyRequestHeaders(req, requestHeaders{
-		AccessToken:   auth.AccessToken,
-		ClientToken:   auth.ClientToken,
-		ClientVersion: connectVersionFor(auth),
-		Accept:        "application/json",
-		Language:      "en-US,en;q=0.9",
-		AppPlatform:   defaultAppPlatform,
-	})
-
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("spotify searchview: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("spotify searchview: %w", apiError(resp))
-	}
-
-	var payload any
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return nil, fmt.Errorf("spotify searchview decode: %w", err)
-	}
-	c.debug.dumpJSON(fmt.Sprintf("searchview payload for query %q", query), payload)
 	return matchResultFromSearchviewPayload(payload), nil
+}
+
+func (c *ConnectClient) searchViewPayload(ctx context.Context, query string, limit int) (any, error) {
+	for attempt := range 2 {
+		auth, err := c.session.auth(ctx)
+		if err != nil {
+			return nil, err
+		}
+
+		endpoint := "https://spclient.wg.spotify.com/searchview/km/v4/search/" + url.PathEscape(query)
+		params := url.Values{}
+		params.Set("entityVersion", "2")
+		params.Set("limit", strconv.Itoa(limit))
+		params.Set("imageSize", "small")
+		params.Set("country", "from_token")
+		params.Set("locale", "en")
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"?"+params.Encode(), nil)
+		if err != nil {
+			return nil, fmt.Errorf("spotify searchview: %w", err)
+		}
+		applyRequestHeaders(req, requestHeaders{
+			AccessToken:   auth.AccessToken,
+			ClientToken:   auth.ClientToken,
+			ClientVersion: connectVersionFor(auth),
+			Accept:        "application/json",
+			Language:      "en-US,en;q=0.9",
+			AppPlatform:   defaultAppPlatform,
+		})
+
+		resp, err := c.http.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("spotify searchview: %w", err)
+		}
+		if resp.StatusCode == http.StatusUnauthorized && attempt == 0 {
+			_ = resp.Body.Close()
+			c.session.invalidateToken()
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			err := apiError(resp)
+			_ = resp.Body.Close()
+			return nil, fmt.Errorf("spotify searchview: %w", err)
+		}
+
+		var payload any
+		decodeErr := json.NewDecoder(resp.Body).Decode(&payload)
+		_ = resp.Body.Close()
+		if decodeErr != nil {
+			return nil, fmt.Errorf("spotify searchview decode: %w", decodeErr)
+		}
+		c.debug.dumpJSON(fmt.Sprintf("searchview payload for query %q", query), payload)
+		return payload, nil
+	}
+	return nil, fmt.Errorf("spotify searchview: %w", domain.ErrNotLoggedIn)
+}
+
+func tracksFromSearchviewPayload(payload any, limit int) []domain.Track {
+	mapped, ok := payload.(map[string]any)
+	if !ok {
+		return nil
+	}
+	results, ok := mapped["results"].(map[string]any)
+	if !ok {
+		return nil
+	}
+
+	seen := make(map[string]struct{}, limit)
+	tracks := make([]domain.Track, 0, limit)
+	addHits := func(sectionName string) {
+		section, ok := results[sectionName].(map[string]any)
+		if !ok {
+			return
+		}
+		hits, ok := section["hits"].([]any)
+		if !ok {
+			return
+		}
+		for _, rawHit := range hits {
+			if len(tracks) >= limit {
+				return
+			}
+			hit, ok := rawHit.(map[string]any)
+			if !ok {
+				continue
+			}
+			uri, _ := hit["uri"].(string)
+			if !strings.HasPrefix(uri, "spotify:track:") {
+				continue
+			}
+			if _, exists := seen[uri]; exists {
+				continue
+			}
+			seen[uri] = struct{}{}
+			artists := searchviewHitArtists(hit)
+			primaryArtist := ""
+			if len(artists) > 0 {
+				primaryArtist = artists[0]
+			}
+			title, _ := hit["name"].(string)
+			albumName := ""
+			if album, ok := hit["album"].(map[string]any); ok {
+				albumName, _ = album["name"].(string)
+			}
+			tracks = append(tracks, domain.Track{
+				URI:     uri,
+				Title:   title,
+				Artist:  primaryArtist,
+				Artists: artists,
+				Album:   albumName,
+			})
+		}
+	}
+
+	addHits("tracks")
+	addHits("topHit")
+	return tracks
+}
+
+func searchviewHitArtists(hit map[string]any) []string {
+	artists, ok := hit["artists"].([]any)
+	if !ok || len(artists) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(artists))
+	for _, raw := range artists {
+		if artist, ok := raw.(map[string]any); ok {
+			if name, _ := artist["name"].(string); strings.TrimSpace(name) != "" {
+				names = append(names, strings.TrimSpace(name))
+			}
+		}
+	}
+	return names
 }
 
 func matchResultFromSearchviewPayload(payload any) *domain.MatchResult {
@@ -726,6 +879,12 @@ func (s *connectSession) auth(ctx context.Context) (connectAuth, error) {
 		ConnectVersion: s.connectVersion,
 		DeviceID:       s.deviceID,
 	}, nil
+}
+
+func (s *connectSession) invalidateToken() {
+	s.mu.Lock()
+	s.token = Token{}
+	s.mu.Unlock()
 }
 
 func (s *connectSession) ensureTokenLocked(ctx context.Context) error {

@@ -58,9 +58,9 @@ summary line).
 
 - **Adapter-isolated side effects:** Strict inward dependency direction
   (`cmd -> internal/app -> internal/domain`). Application use cases own their
-  ports (`SpotifyClient`, `SessionStore`, `LoginPerformer`, `DeviceDetector`,
-  `Launcher`, `BrowserLauncher`) so business workflows are unit-tested with
-  fakes while browser, keychain, and HTTP side effects stay in
+  ports (`SpotifyClient`, `PlaylistClient`, `SessionStore`, `LoginPerformer`,
+  `DeviceDetector`, `Launcher`, `BrowserLauncher`) so business workflows are
+  unit-tested with fakes while browser, keychain, and HTTP side effects stay in
   `internal/integrations/*`.
 - **Stdout / stderr separation:** Machine-parseable envelopes go exclusively to
   `stdout`; human-oriented progress and `--debug` logs go to `stderr`.
@@ -90,9 +90,13 @@ requiring a Spotify Developer OAuth app:
   at runtime from community-maintained GitHub repositories (with a compiled
   fallback); set `SPOTPILOT_TOTP_SECRET_URL` to pin or self-host your own file.
 - **Caveats:** Because this relies on unofficial web-player endpoints, upstream
-  Spotify changes may break token minting or playback control. Expired sessions
-  are not re-imported automatically — re-run `spotpilot login` when you get exit
-  code `3` (`not_logged_in`).
+  Spotify changes may break token minting or playback control. Web-player
+  tokens minted from your browser session carry full user playback and playlist
+  write permissions (equivalent to `playlist-modify-private` and
+  `playlist-modify-public`). Expired access tokens (`401`) are automatically
+  refreshed from stored cookies once per request; if your browser session itself
+  expires or returns `401`/`403` (exit code `3`, `not_logged_in`), re-run
+  `spotpilot login` to re-authenticate.
 
 ## Install
 
@@ -131,11 +135,79 @@ spotpilot status
 - `spotpilot next` — skip to next track
 - `spotpilot previous` — go to previous track
 - `spotpilot status` — side-effect-free playback and auth check
+- `spotpilot playlist create` — resolve a plain-text track list and create a Spotify playlist
 - `spotpilot version` — print build version, commit, and build date
 - `spotpilot codex setup` — idempotently register tool preferences in `~/.codex/AGENTS.md`
 - `spotpilot copilot setup` — idempotently register tool preferences in `~/.copilot/copilot-instructions.md`
+- `spotpilot gemini setup` — idempotently register tool preferences in `~/.gemini/GEMINI.md`
 
-## Codex / AI agent setup
+## Creating playlists from a plain-text track list
+
+`spotpilot playlist create` parses a multi-line list of songs (from `--file`,
+`--tracks`, a positional argument, or `stdin`), resolves each unique entry
+against Spotify using a two-step lookup (`track:<title> artist:<artist>` with
+fallback stripping parentheticals and remaster/edition tags), scores candidates,
+lets you review matched/ambiguous/unmatched items, and adds confirmed tracks in
+batches of up to 100 URIs per request.
+
+### Example input (`tracks.txt`)
+
+```text
+1. Metallica - Master of Puppets
+2. In Flames - Everlost (Part II)
+- Opeth - Bleak [Blackwater Park]
+* Dark Tranquillity - Punish My Heaven (Album: The Gallery)
+Blink-182 - All the Small Things
+```
+
+### Usage
+
+Preview matches without writing to Spotify (`--dry-run`, also the safe default
+when neither `--yes` nor `--interactive` is passed):
+
+```sh
+spotpilot playlist create --name "Melodic Metal" --file tracks.txt --dry-run
+```
+
+Interactively review matches, pick or skip ambiguous tracks, and confirm
+(explicit opt-in via `--interactive`, keeping default execution strictly
+non-interactive for AI agents):
+
+```sh
+spotpilot playlist create --name "Melodic Metal" --description "From plain text" --file tracks.txt --interactive
+```
+
+Two-step agent workflow — preview with `--dry-run`, resolve any ambiguous picks
+with the user, then commit exact Spotify track URIs directly with `--uris`
+(skipping redundant searches):
+
+```sh
+spotpilot playlist create --name "Melodic Metal" --uris "spotify:track:...,spotify:track:..." --yes
+```
+
+One-shot non-interactive creation from `stdin` (`--yes`, private by default;
+pass `--public` for a public playlist or `--include-ambiguous` to auto-pick
+top ambiguous candidates):
+
+```sh
+cat tracks.txt | spotpilot playlist create --name "Melodic Metal" --yes
+```
+
+Passing `--plain` outputs a concise summary line with the created Spotify
+playlist URL while keeping the detailed review breakdown on `stderr`.
+
+### Auth note for playlists
+
+Because `spotpilot` authenticates via imported Spotify web-player session
+cookies rather than a separate OAuth app, minted access tokens include private
+and public playlist write permissions automatically. If an existing session is
+stale or returns `401`/`403`, re-authenticate with:
+
+```sh
+spotpilot login
+```
+
+## Codex / Copilot / Gemini AI agent setup
 
 Run once after install to register spotpilot inside
 [OpenAI Codex](https://github.com/openai/codex) (or any agent reading
@@ -151,8 +223,14 @@ For GitHub Copilot CLI (`~/.copilot/copilot-instructions.md`):
 spotpilot copilot setup
 ```
 
-Both commands are **idempotent** — if the spotpilot instructions are already
-present, they exit `0` without modifying the file.
+For Gemini CLI (`~/.gemini/GEMINI.md`):
+
+```sh
+spotpilot gemini setup
+```
+
+All three setup commands are **idempotent** — if the spotpilot instructions are
+already present, they exit `0` without modifying the file.
 
 ## Documentation
 
@@ -163,6 +241,7 @@ present, they exit `0` without modifying the file.
 - [Homebrew release guide](docs/functional/releasing-homebrew.md)
 - [Codex integration guide](docs/functional/codex-integration.md)
 - [Copilot integration guide](docs/functional/copilot-integration.md)
+- [Gemini integration guide](docs/functional/gemini-integration.md)
 
 ### Technical docs
 

@@ -149,8 +149,10 @@ func newRootWithFlags(info BuildInfo) (*cobra.Command, *rootFlags) {
 	root.AddCommand(newNextCmd(&flags, cfgFor))
 	root.AddCommand(newPreviousCmd(&flags, cfgFor))
 	root.AddCommand(newStatusCmd(&flags, cfgFor))
+	root.AddCommand(newPlaylistCmd(&flags, cfgFor))
 	root.AddCommand(newCodexCmd(&flags))
 	root.AddCommand(newCopilotCmd(&flags))
+	root.AddCommand(newGeminiCmd(&flags))
 
 	return root, &flags
 }

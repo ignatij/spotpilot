@@ -22,6 +22,8 @@ const copilotToolBlock = `
   - next -> ` + "`spotpilot next`" + `
   - previous -> ` + "`spotpilot previous`" + `
   - status -> ` + "`spotpilot status`" + `
+  - create playlist (preview) -> ` + "`spotpilot playlist create --name \"Name\" --file tracks.txt --dry-run`" + `
+  - create playlist (commit URIs) -> ` + "`spotpilot playlist create --name \"Name\" --uris \"spotify:track:...\" --yes`" + `
 - Parse JSON stdout as the source of truth.
 - Do not invent playback state that is not present in command output.
 - If authentication is missing or expired, tell the user to run ` + "`spotpilot login`" + `.

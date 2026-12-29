@@ -56,3 +56,28 @@ type deviceItem struct {
 	Type     string `json:"type"`
 	IsActive bool   `json:"is_active"`
 }
+
+type userProfileResponse struct {
+	ID string `json:"id"`
+}
+
+type createPlaylistRequest struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Public      bool   `json:"public"`
+}
+
+type playlistResponse struct {
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	Description  string `json:"description"`
+	Public       bool   `json:"public"`
+	URI          string `json:"uri"`
+	ExternalURLs struct {
+		Spotify string `json:"spotify"`
+	} `json:"external_urls"`
+}
+
+type addPlaylistItemsRequest struct {
+	URIs []string `json:"uris"`
+}

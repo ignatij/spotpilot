@@ -20,10 +20,11 @@ const (
 
 // Track represents a Spotify track.
 type Track struct {
-	URI    string
-	Title  string
-	Artist string
-	Album  string
+	URI     string
+	Title   string
+	Artist  string
+	Artists []string
+	Album   string
 }
 
 // Album represents a Spotify album.

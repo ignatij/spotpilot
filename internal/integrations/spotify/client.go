@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -15,13 +17,21 @@ import (
 	"github.com/ignatij/spotpilot/internal/domain"
 )
 
-const searchResultLimit = 5
+const (
+	searchResultLimit        = 5
+	defaultRateLimitRetries  = 1
+	defaultMaxRetryAfter     = 5 * time.Second
+	playlistRateLimitRetries = 3
+	playlistMaxRetryAfter    = 30 * time.Second
+	defaultMissingRetryAfter = 1 * time.Second
+)
 
-// Client implements the app.SpotifyClient port.
+// Client implements the app.SpotifyClient and app.PlaylistClient ports.
 type Client struct {
 	http          *http.Client
 	baseURL       string
 	tokenProvider func(context.Context) (Token, error)
+	sleep         func(context.Context, time.Duration) error
 	debug         debugLogger
 
 	mu        sync.Mutex
@@ -35,6 +45,7 @@ func New(tokenProvider func(context.Context) (Token, error)) *Client {
 		http:          &http.Client{Timeout: 10 * time.Second},
 		baseURL:       "https://api.spotify.com/v1",
 		tokenProvider: tokenProvider,
+		sleep:         sleepWithContext,
 	}
 }
 
@@ -71,53 +82,90 @@ func (c *Client) token(ctx context.Context) (Token, error) {
 	return tok, nil
 }
 
+func (c *Client) invalidateToken() {
+	c.mu.Lock()
+	c.lastToken = Token{}
+	c.mu.Unlock()
+}
+
 func (c *Client) do(ctx context.Context, method, path string, body string) (*http.Response, error) {
-	auth, err := c.authHeader(ctx)
-	if err != nil {
-		return nil, err
+	return c.doWithRetry(ctx, method, path, body, defaultRateLimitRetries, defaultMaxRetryAfter)
+}
+
+func (c *Client) doWithRetry(ctx context.Context, method, path string, body string, maxRateLimitRetries int, maxRetryAfter time.Duration) (*http.Response, error) {
+	refreshedAuth := false
+	rateLimitAttempts := 0
+
+	sleepFn := c.sleep
+	if sleepFn == nil {
+		sleepFn = sleepWithContext
 	}
-	makeRequest := func(reqCtx context.Context) (*http.Response, error) {
-		var bodyReader *strings.Reader
+
+	for {
+		auth, err := c.authHeader(ctx)
+		if err != nil {
+			return nil, err
+		}
+
+		var bodyReader io.Reader
 		if body != "" {
 			bodyReader = strings.NewReader(body)
 		}
-		var req *http.Request
-		if bodyReader != nil {
-			req, err = http.NewRequestWithContext(reqCtx, method, c.baseURL+path, bodyReader)
-		} else {
-			req, err = http.NewRequestWithContext(reqCtx, method, c.baseURL+path, nil)
-		}
+		req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bodyReader)
 		if err != nil {
 			return nil, err
 		}
 		req.Header.Set("Authorization", auth)
 		req.Header.Set("Content-Type", "application/json")
-		return c.http.Do(req)
-	}
 
-	resp, err := makeRequest(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode != http.StatusTooManyRequests {
+		resp, err := c.http.Do(req)
+		if err != nil {
+			return nil, err
+		}
+
+		// On 401 Unauthorized, invalidate the cached token and retry once via
+		// the token provider so expired tokens refresh cleanly.
+		if resp.StatusCode == http.StatusUnauthorized && !refreshedAuth {
+			refreshedAuth = true
+			_ = resp.Body.Close()
+			c.invalidateToken()
+			continue
+		}
+
+		// On 429 Too Many Requests, honor Retry-After with bounded retries.
+		if resp.StatusCode == http.StatusTooManyRequests && rateLimitAttempts < maxRateLimitRetries {
+			retryAfter, ok := retryAfterDuration(resp)
+			if !ok || retryAfter <= 0 {
+				// Only apply a short default wait for multi-retry workflows (e.g. playlists).
+				if maxRateLimitRetries <= defaultRateLimitRetries {
+					return resp, nil
+				}
+				retryAfter = defaultMissingRetryAfter
+			}
+			if retryAfter > maxRetryAfter {
+				return resp, nil
+			}
+			rateLimitAttempts++
+			_ = resp.Body.Close()
+			if err := sleepFn(ctx, retryAfter); err != nil {
+				return nil, err
+			}
+			continue
+		}
+
 		return resp, nil
 	}
+}
 
-	retryAfter, ok := retryAfterDuration(resp)
-	if !ok || retryAfter <= 0 || retryAfter > 5*time.Second {
-		return resp, nil
-	}
-	resp.Body.Close()
-
-	timer := time.NewTimer(retryAfter)
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return ctx.Err()
 	case <-timer.C:
+		return nil
 	}
-
-	return makeRequest(ctx)
 }
 
 // Search searches Spotify for tracks, albums, and artists, returning the
@@ -461,7 +509,203 @@ func (c *Client) ListDevices(ctx context.Context) ([]domain.Device, error) {
 	return devices, nil
 }
 
+// SearchTracks searches Spotify specifically for tracks and returns up to limit candidates.
+func (c *Client) SearchTracks(ctx context.Context, query string, limit int) ([]domain.Track, error) {
+	if limit <= 0 {
+		limit = searchResultLimit
+	}
+	// Use fast retry policy on public search so HybridClient can fail over to
+	// SearchView quickly when Spotify rate-limits api.spotify.com/v1/search.
+	resp, err := c.do(
+		ctx,
+		http.MethodGet,
+		fmt.Sprintf("/search?q=%s&type=track&limit=%d", encodeQuery(query), limit),
+		"",
+	)
+	if err != nil {
+		return nil, fmt.Errorf("spotify track search: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, apiError(resp)
+	}
+
+	var sr searchResponse
+	if err := json.NewDecoder(resp.Body).Decode(&sr); err != nil {
+		return nil, fmt.Errorf("decoding track search response: %w", err)
+	}
+	c.debug.dumpJSON(fmt.Sprintf("web track search response for query %q", query), sr.Tracks)
+
+	tracks := make([]domain.Track, 0, len(sr.Tracks.Items))
+	for _, item := range sr.Tracks.Items {
+		tracks = append(tracks, mapTrackItem(item))
+	}
+	return tracks, nil
+}
+
+// CreatePlaylist creates a new Spotify playlist for the authenticated user.
+func (c *Client) CreatePlaylist(ctx context.Context, name, description string, public bool) (*domain.Playlist, error) {
+	payload, err := json.Marshal(createPlaylistRequest{
+		Name:        name,
+		Description: description,
+		Public:      public,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("encoding create playlist request: %w", err)
+	}
+
+	resp, err := c.doWithRetry(
+		ctx,
+		http.MethodPost,
+		"/me/playlists",
+		string(payload),
+		playlistRateLimitRetries,
+		playlistMaxRetryAfter,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("spotify create playlist: %w", err)
+	}
+
+	// Fall back to /users/{user_id}/playlists if /me/playlists is unavailable.
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+		_ = resp.Body.Close()
+		userID, userErr := c.currentUserID(ctx)
+		if userErr != nil {
+			return nil, fmt.Errorf("spotify create playlist: %w", userErr)
+		}
+		resp, err = c.doWithRetry(
+			ctx,
+			http.MethodPost,
+			fmt.Sprintf("/users/%s/playlists", url.PathEscape(userID)),
+			string(payload),
+			playlistRateLimitRetries,
+			playlistMaxRetryAfter,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("spotify create playlist: %w", err)
+		}
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusForbidden {
+		return nil, fmt.Errorf("spotify create playlist: status 403 (insufficient permissions — run 'spotpilot login' again)")
+	}
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("spotify create playlist: %w", apiError(resp))
+	}
+
+	var pr playlistResponse
+	if err := json.NewDecoder(resp.Body).Decode(&pr); err != nil {
+		return nil, fmt.Errorf("decoding playlist response: %w", err)
+	}
+
+	webURL := strings.TrimSpace(pr.ExternalURLs.Spotify)
+	if webURL == "" && pr.ID != "" {
+		webURL = fmt.Sprintf("https://open.spotify.com/playlist/%s", pr.ID)
+	}
+	return &domain.Playlist{
+		ID:          pr.ID,
+		Name:        pr.Name,
+		Description: pr.Description,
+		Public:      pr.Public,
+		URI:         pr.URI,
+		URL:         webURL,
+	}, nil
+}
+
+// AddPlaylistTracks appends a batch of track URIs to the given Spotify playlist.
+func (c *Client) AddPlaylistTracks(ctx context.Context, playlistID string, uris []string) error {
+	if len(uris) == 0 {
+		return nil
+	}
+	payload, err := json.Marshal(addPlaylistItemsRequest{URIs: uris})
+	if err != nil {
+		return fmt.Errorf("encoding add playlist tracks request: %w", err)
+	}
+
+	escapedID := url.PathEscape(strings.TrimSpace(playlistID))
+	resp, err := c.doWithRetry(
+		ctx,
+		http.MethodPost,
+		fmt.Sprintf("/playlists/%s/items", escapedID),
+		string(payload),
+		playlistRateLimitRetries,
+		playlistMaxRetryAfter,
+	)
+	if err != nil {
+		return fmt.Errorf("spotify add playlist tracks: %w", err)
+	}
+
+	// Fall back to legacy /tracks path if /items is not supported by an endpoint.
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
+		_ = resp.Body.Close()
+		resp, err = c.doWithRetry(
+			ctx,
+			http.MethodPost,
+			fmt.Sprintf("/playlists/%s/tracks", escapedID),
+			string(payload),
+			playlistRateLimitRetries,
+			playlistMaxRetryAfter,
+		)
+		if err != nil {
+			return fmt.Errorf("spotify add playlist tracks: %w", err)
+		}
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusForbidden {
+		return fmt.Errorf("spotify add playlist tracks: status 403 (insufficient permissions — run 'spotpilot login' again)")
+	}
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("spotify add playlist tracks: %w", apiError(resp))
+	}
+	return nil
+}
+
+func (c *Client) currentUserID(ctx context.Context) (string, error) {
+	resp, err := c.doWithRetry(ctx, http.MethodGet, "/me", "", playlistRateLimitRetries, playlistMaxRetryAfter)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", apiError(resp)
+	}
+	var profile userProfileResponse
+	if err := json.NewDecoder(resp.Body).Decode(&profile); err != nil {
+		return "", fmt.Errorf("decoding user profile: %w", err)
+	}
+	if strings.TrimSpace(profile.ID) == "" {
+		return "", errors.New("missing Spotify user ID in /me response")
+	}
+	return profile.ID, nil
+}
+
+func mapTrackItem(item trackItem) domain.Track {
+	artists := make([]string, 0, len(item.Artists))
+	for _, a := range item.Artists {
+		if name := strings.TrimSpace(a.Name); name != "" {
+			artists = append(artists, name)
+		}
+	}
+	primary := ""
+	if len(artists) > 0 {
+		primary = artists[0]
+	}
+	return domain.Track{
+		URI:     item.URI,
+		Title:   item.Name,
+		Artist:  primary,
+		Artists: artists,
+		Album:   item.Album.Name,
+	}
+}
+
 func apiError(resp *http.Response) error {
+	if resp.StatusCode == http.StatusUnauthorized {
+		return fmt.Errorf("%w: spotify API error: status %d", domain.ErrNotLoggedIn, resp.StatusCode)
+	}
 	if resp.StatusCode == http.StatusTooManyRequests {
 		if retryAfter, ok := retryAfterDuration(resp); ok {
 			return fmt.Errorf("spotify API error: status %d retry_after=%s", resp.StatusCode, retryAfter)
@@ -475,15 +719,24 @@ func retryAfterDuration(resp *http.Response) (time.Duration, bool) {
 	if value == "" {
 		return 0, false
 	}
-	seconds, err := time.ParseDuration(value + "s")
-	if err == nil {
-		return seconds, true
+	if seconds, err := strconv.Atoi(value); err == nil {
+		return time.Duration(seconds) * time.Second, true
+	}
+	if seconds, err := strconv.ParseFloat(value, 64); err == nil {
+		return time.Duration(seconds * float64(time.Second)), true
+	}
+	if t, err := http.ParseTime(value); err == nil {
+		d := time.Until(t)
+		if d < 0 {
+			return 0, true
+		}
+		return d, true
 	}
 	return 0, false
 }
 
 func encodeQuery(q string) string {
-	return strings.ReplaceAll(q, " ", "+")
+	return url.QueryEscape(q)
 }
 
 func (c *Client) transferPlayback(ctx context.Context, deviceID string) error {

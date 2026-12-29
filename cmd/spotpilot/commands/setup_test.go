@@ -108,3 +108,52 @@ func TestApplyInstructionSetupSkipsExistingSpotpilotBlock(t *testing.T) {
 		t.Fatalf("unexpected result: %+v", res)
 	}
 }
+
+func TestApplyInstructionSetupGemini(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	target := filepath.Join(root, ".gemini", "GEMINI.md")
+
+	res, msg, err := applyInstructionSetup(instructionSetupSpec{
+		targetFile:    target,
+		targetDir:     filepath.Dir(target),
+		commandName:   "gemini setup",
+		targetLabel:   target,
+		presentNeedle: "## Spotpilot (Spotify CLI)",
+		block:         geminiToolBlock,
+	})
+	if err != nil {
+		t.Fatalf("applyInstructionSetup returned error: %v", err)
+	}
+	if !res.Created || res.Updated || res.Skipped {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if !strings.Contains(msg, "created") {
+		t.Fatalf("unexpected message: %q", msg)
+	}
+
+	data, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("reading created file: %v", err)
+	}
+	if !strings.Contains(string(data), "spotpilot playlist create") {
+		t.Fatalf("expected playlist create instructions in GEMINI.md, got: %q", string(data))
+	}
+
+	// Running a second time must be idempotent.
+	res2, _, err := applyInstructionSetup(instructionSetupSpec{
+		targetFile:    target,
+		targetDir:     filepath.Dir(target),
+		commandName:   "gemini setup",
+		targetLabel:   target,
+		presentNeedle: "## Spotpilot (Spotify CLI)",
+		block:         geminiToolBlock,
+	})
+	if err != nil {
+		t.Fatalf("second applyInstructionSetup returned error: %v", err)
+	}
+	if !res2.Skipped || res2.Created || res2.Updated {
+		t.Fatalf("expected second run to skip, got: %+v", res2)
+	}
+}

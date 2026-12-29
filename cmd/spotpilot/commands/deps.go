@@ -19,6 +19,7 @@ type deps struct {
 	store          app.SessionStore
 	loginPerformer app.LoginPerformer
 	spotify        app.SpotifyClient
+	playlist       app.PlaylistClient
 	devices        app.DeviceDetector
 	appLauncher    app.Launcher
 	browser        app.BrowserLauncher
@@ -86,6 +87,7 @@ func buildDeps(cfg config.Config) (*deps, error) {
 		store:          store,
 		loginPerformer: loginPerformer,
 		spotify:        spotifyClient,
+		playlist:       spotifyClient,
 		devices:        deviceDetector,
 		appLauncher:    appLauncher,
 		browser:        b,
