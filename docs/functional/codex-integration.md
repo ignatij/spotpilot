@@ -23,7 +23,7 @@ say or do next.
 1. Install `spotpilot`:
 
 ```sh
-brew install ignatij/spotpilot/spotpilot
+brew install ignatij/tap/spotpilot
 ```
 
 2. Verify installation:

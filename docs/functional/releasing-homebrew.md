@@ -17,9 +17,9 @@ For Spotpilot:
 
 | Piece | Value |
 |---|---|
-| Tap repository on GitHub | `ignatij/homebrew-spotpilot` |
-| Add tap | `brew tap ignatij/spotpilot` |
-| Install | `brew install ignatij/spotpilot/spotpilot` |
+| Tap repository on GitHub | `ignatij/homebrew-tap` |
+| Add tap | `brew tap ignatij/tap` |
+| Install | `brew install ignatij/tap/spotpilot` |
 
 Homebrew itself never touches your main code repository.  GoReleaser
 automatically pushes the generated formula file into the tap repository
@@ -30,7 +30,7 @@ every time you cut a release.
 ## Step 1 — Create the tap repository
 
 1. Go to [https://github.com/new](https://github.com/new).
-2. Set the repository name **exactly** to `homebrew-spotpilot`.
+2. Set the repository name **exactly** to `homebrew-tap`.
 3. Owner must be `ignatij` (matches `.goreleaser.yml`).
 4. Leave it public (Homebrew installs require publicly reachable formula and release assets).
 5. Add a short description, for example: *Homebrew formula for spotpilot*.
@@ -51,7 +51,7 @@ automatically (that token only has access to the current repository).
    - **Token name**: `homebrew-tap-spotpilot`
    - **Expiration**: 1 year (or no expiration)
    - **Resource owner**: `ignatij`
-   - **Repository access**: Only selected — pick `homebrew-spotpilot`
+   - **Repository access**: Only selected — pick `homebrew-tap`
    - **Permissions → Contents**: Read and write
 3. Click **Generate token** and copy the value immediately (it is shown once).
 
@@ -91,7 +91,7 @@ What happens automatically:
    (amd64 + arm64).
 3. GoReleaser creates a GitHub Release with the binaries and `checksums.txt`.
 4. GoReleaser pushes a generated `spotpilot.rb` formula into
-   `ignatij/homebrew-spotpilot`.
+   `ignatij/homebrew-tap`.
 
 The formula file looks roughly like:
 
@@ -114,10 +114,10 @@ end
 
 ```sh
 # Add your tap (only needed once per machine)
-brew tap ignatij/spotpilot
+brew tap ignatij/tap
 
 # Install
-brew install ignatij/spotpilot/spotpilot
+brew install ignatij/tap/spotpilot
 
 # Verify
 spotpilot version
@@ -134,7 +134,7 @@ Expected output:
 ## Upgrading later
 
 ```sh
-brew upgrade ignatij/spotpilot/spotpilot
+brew upgrade ignatij/tap/spotpilot
 ```
 
 ## Troubleshooting
@@ -143,6 +143,6 @@ brew upgrade ignatij/spotpilot/spotpilot
 |---|---|---|
 | Download failed for `.../releases/download/.../spotpilot_darwin_arm64.tar.gz` | Main repo or release assets are not publicly accessible | Make `ignatij/spotpilot` public and ensure the release is published (not draft), then reinstall |
 | Release workflow fails with `401` pushing formula | Wrong token or missing secret | Re-check step 3 |
-| `brew install` says formula not found | Tap not added | Run `brew tap ignatij/spotpilot` first |
+| `brew install` says formula not found | Tap not added | Run `brew tap ignatij/tap` first |
 | Binary architecture mismatch on Apple Silicon | Old `arch` setting | Ensure `.goreleaser.yml` includes `arm64` under `goarch` |
 | `spotpilot version` shows `dev` | Binary not built by GoReleaser | Use the brew-installed binary, not a local `go build` |

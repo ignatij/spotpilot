@@ -103,7 +103,7 @@ requiring a Spotify Developer OAuth app:
 ### Homebrew (recommended)
 
 ```sh
-brew install ignatij/spotpilot/spotpilot
+brew install ignatij/tap/spotpilot
 ```
 
 ### Build from source

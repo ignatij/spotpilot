@@ -43,7 +43,7 @@ brews:
     license: "MIT"
     repository:
       owner: ignatij
-      name: homebrew-spotpilot
+      name: homebrew-tap
       token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
     install: |
       bin.install "spotpilot"
