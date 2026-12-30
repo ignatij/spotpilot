@@ -71,3 +71,24 @@ func TestDecodeKeychainPayload(t *testing.T) {
 		})
 	}
 }
+
+func TestClassifySecurityExit(t *testing.T) {
+	t.Parallel()
+
+	if err := classifySecurityExit(securityExitItemNotFound, "The specified item could not be found"); err != nil {
+		t.Fatalf("expected nil for item-not-found exit 44, got %v", err)
+	}
+
+	err := classifySecurityExit(36, "User interaction is not allowed.")
+	if err == nil {
+		t.Fatal("expected error for keychain access failure exit 36")
+	}
+	if !strings.Contains(err.Error(), "exit 36") || !strings.Contains(err.Error(), "User interaction is not allowed") {
+		t.Fatalf("unexpected error message: %v", err)
+	}
+
+	errNoStderr := classifySecurityExit(1, "")
+	if errNoStderr == nil || !strings.Contains(errNoStderr.Error(), "exit 1") {
+		t.Fatalf("unexpected error without stderr: %v", errNoStderr)
+	}
+}

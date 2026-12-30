@@ -102,8 +102,7 @@ func newPlaylistCmd(flags *rootFlags, cfgFor func() (config.Config, error)) *cob
 		if err != nil {
 			return nil, err
 		}
-		loginUC := app.NewLogin(d.store, d.loginPerformer)
-		return app.NewPlaylist(loginUC, d.playlist), nil
+		return app.NewPlaylist(d.store, d.playlist), nil
 	}))
 	return playlist
 }

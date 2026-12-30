@@ -14,6 +14,11 @@ import (
 const (
 	keychainService = "spotpilot"
 	keychainAccount = "spotpilot-session"
+
+	// macOS `security find-generic-password` exit code when the item does not exist
+	// (errSecItemNotFound). Other non-zero exits (e.g. sandbox denial, locked
+	// keychain, user cancellation) indicate an access failure, not a missing session.
+	securityExitItemNotFound = 44
 )
 
 type keychainStore struct{}
@@ -28,12 +33,7 @@ func (k *keychainStore) Load(ctx context.Context) (*Session, error) {
 	out, err := exec.CommandContext(ctx, "security", "find-generic-password",
 		"-a", keychainAccount, "-s", keychainService, "-w").Output()
 	if err != nil {
-		// A non-zero exit (e.g. item not found) is not a store error.
-		var ee *exec.ExitError
-		if errors.As(err, &ee) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("reading from keychain: %w", err)
+		return nil, classifyKeychainLoadError(err)
 	}
 	sess, err := decodeKeychainPayload(strings.TrimSpace(string(out)))
 	if err != nil {
@@ -41,6 +41,25 @@ func (k *keychainStore) Load(ctx context.Context) (*Session, error) {
 		return nil, nil
 	}
 	return sess, nil
+}
+
+func classifyKeychainLoadError(err error) error {
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return classifySecurityExit(ee.ExitCode(), string(ee.Stderr))
+	}
+	return fmt.Errorf("reading from macOS keychain: %w", err)
+}
+
+func classifySecurityExit(exitCode int, stderr string) error {
+	if exitCode == securityExitItemNotFound {
+		return nil
+	}
+	msg := strings.TrimSpace(stderr)
+	if msg != "" {
+		return fmt.Errorf("reading from macOS keychain failed (exit %d): %s", exitCode, msg)
+	}
+	return fmt.Errorf("reading from macOS keychain failed (exit %d)", exitCode)
 }
 
 func (k *keychainStore) Save(ctx context.Context, sess *Session) error {

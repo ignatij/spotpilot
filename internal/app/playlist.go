@@ -38,24 +38,39 @@ type CommitPlaylistResult struct {
 
 // Playlist orchestrates plain-text track resolution and Spotify playlist creation.
 type Playlist struct {
-	login   *Login
+	store   SessionStore
 	spotify PlaylistClient
 }
 
 // NewPlaylist creates a Playlist use case.
-func NewPlaylist(login *Login, spotify PlaylistClient) *Playlist {
-	return &Playlist{login: login, spotify: spotify}
+func NewPlaylist(store SessionStore, spotify PlaylistClient) *Playlist {
+	return &Playlist{store: store, spotify: spotify}
 }
 
-// Resolve parses the plain-text track list, ensures a valid Spotify session,
+func (u *Playlist) ensureSession(ctx context.Context) error {
+	sess, err := u.store.Load(ctx)
+	if err != nil {
+		return err
+	}
+	if !hasSessionCookie(sess, "sp_dc") {
+		return &appError{
+			cat: catAuth,
+			msg: "not logged in — run 'spotpilot login' first",
+		}
+	}
+	return nil
+}
+
+// Resolve parses the plain-text track list, checks for a saved Spotify session,
 // and resolves each unique track using a two-step strict + fallback lookup.
+// Unlike playback commands, playlist operations never auto-launch Chrome login.
 func (u *Playlist) Resolve(ctx context.Context, in ResolveTracksInput) (*ResolveTracksResult, error) {
 	parsed := domain.ParseTrackList(in.RawText)
 	if len(parsed.Queries) == 0 {
 		return nil, &appError{cat: catValidation, msg: "no tracks found in input"}
 	}
 
-	if _, err := u.login.Run(ctx, LoginInput{}); err != nil {
+	if err := u.ensureSession(ctx); err != nil {
 		return nil, err
 	}
 
@@ -130,7 +145,7 @@ func (u *Playlist) Create(ctx context.Context, in CommitPlaylistInput) (*CommitP
 		return nil, &appError{cat: catNotFound, msg: "no confirmed tracks to add to playlist"}
 	}
 
-	if _, err := u.login.Run(ctx, LoginInput{}); err != nil {
+	if err := u.ensureSession(ctx); err != nil {
 		return nil, err
 	}
 

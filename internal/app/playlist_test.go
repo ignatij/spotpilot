@@ -84,7 +84,7 @@ func TestPlaylistResolve_StrictAndFallbackBehavior(t *testing.T) {
 		},
 	}
 
-	uc := app.NewPlaylist(app.NewLogin(loggedInStore(), &fakeLoginPerformer{}), client)
+	uc := app.NewPlaylist(loggedInStore(), client)
 	res, err := uc.Resolve(context.Background(), app.ResolveTracksInput{
 		RawText: "1. Metallica - Master of Puppets\n2. In Flames - Everlost (Part II)\n3. Nobody - Nonexistent\nMetallica - Master of Puppets",
 	})
@@ -125,7 +125,7 @@ func TestPlaylistResolve_DirectURISkipsSearch(t *testing.T) {
 	t.Parallel()
 
 	client := &fakePlaylistSpotify{}
-	uc := app.NewPlaylist(app.NewLogin(loggedInStore(), &fakeLoginPerformer{}), client)
+	uc := app.NewPlaylist(loggedInStore(), client)
 
 	res, err := uc.Resolve(context.Background(), app.ResolveTracksInput{
 		RawText: "spotify:track:abc123\nhttps://open.spotify.com/track/def456?si=1",
@@ -150,7 +150,7 @@ func TestPlaylistCreate_BatchesOver100Tracks(t *testing.T) {
 	}
 
 	client := &fakePlaylistSpotify{}
-	uc := app.NewPlaylist(app.NewLogin(loggedInStore(), &fakeLoginPerformer{}), client)
+	uc := app.NewPlaylist(loggedInStore(), client)
 
 	res, err := uc.Create(context.Background(), app.CommitPlaylistInput{
 		Name:        "Big Playlist",
@@ -201,25 +201,31 @@ func TestPlaylist_ErrorCategories(t *testing.T) {
 	}
 
 	t.Run("empty input is validation error", func(t *testing.T) {
-		uc := app.NewPlaylist(app.NewLogin(loggedInStore(), &fakeLoginPerformer{}), &fakePlaylistSpotify{})
+		uc := app.NewPlaylist(loggedInStore(), &fakePlaylistSpotify{})
 		_, err := uc.Resolve(context.Background(), app.ResolveTracksInput{RawText: "  \n  "})
 		assertCat(t, err, "validation")
 	})
 
 	t.Run("empty playlist name is validation error", func(t *testing.T) {
-		uc := app.NewPlaylist(app.NewLogin(loggedInStore(), &fakeLoginPerformer{}), &fakePlaylistSpotify{})
+		uc := app.NewPlaylist(loggedInStore(), &fakePlaylistSpotify{})
 		_, err := uc.Create(context.Background(), app.CommitPlaylistInput{Name: "   ", TrackURIs: []string{"spotify:track:1"}})
 		assertCat(t, err, "validation")
 	})
 
 	t.Run("zero confirmed tracks is not_found", func(t *testing.T) {
-		uc := app.NewPlaylist(app.NewLogin(loggedInStore(), &fakeLoginPerformer{}), &fakePlaylistSpotify{})
+		uc := app.NewPlaylist(loggedInStore(), &fakePlaylistSpotify{})
 		_, err := uc.Create(context.Background(), app.CommitPlaylistInput{Name: "Empty", TrackURIs: nil})
 		assertCat(t, err, "not_found")
 	})
 
+	t.Run("missing session returns auth error without launching login", func(t *testing.T) {
+		uc := app.NewPlaylist(&fakeStore{session: nil}, &fakePlaylistSpotify{})
+		_, err := uc.Resolve(context.Background(), app.ResolveTracksInput{RawText: "Metallica - One"})
+		assertCat(t, err, "auth")
+	})
+
 	t.Run("expired session propagates auth error", func(t *testing.T) {
-		uc := app.NewPlaylist(app.NewLogin(loggedInStore(), &fakeLoginPerformer{}), &fakePlaylistSpotify{
+		uc := app.NewPlaylist(loggedInStore(), &fakePlaylistSpotify{
 			searchErr: domain.ErrNotLoggedIn,
 		})
 		_, err := uc.Resolve(context.Background(), app.ResolveTracksInput{RawText: "Metallica - One"})

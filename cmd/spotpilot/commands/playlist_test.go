@@ -25,12 +25,6 @@ func (stubStore) Load(context.Context) (*app.Session, error) {
 func (stubStore) Save(context.Context, *app.Session) error { return nil }
 func (stubStore) Clear(context.Context) error              { return nil }
 
-type stubLoginPerformer struct{}
-
-func (stubLoginPerformer) PerformLogin(context.Context) (*app.Session, error) {
-	return &app.Session{Cookies: []app.Cookie{{Name: "sp_dc", Value: "tok"}, {Name: "sp_t", Value: "dev"}}}, nil
-}
-
 type stubPlaylistClient struct {
 	searchByQuery map[string][]domain.Track
 	createdName   string
@@ -83,7 +77,7 @@ func runTestPlaylistCmd(t *testing.T, client app.PlaylistClient, args []string, 
 
 	plCmd := &cobra.Command{Use: "playlist"}
 	plCmd.AddCommand(newPlaylistCreateCmd(&flags, cfgFor, func(config.Config) (*app.Playlist, error) {
-		return app.NewPlaylist(app.NewLogin(stubStore{}, stubLoginPerformer{}), client), nil
+		return app.NewPlaylist(stubStore{}, client), nil
 	}))
 	root.AddCommand(plCmd)
 	root.SetArgs(args)

@@ -38,7 +38,7 @@ func (p *cdpLoginPerformer) PerformLogin(ctx context.Context) (*app.Session, err
 		return nil, fmt.Errorf("login requires Chrome or Chromium: %w", err)
 	}
 
-	browserCtx, cleanup, err := launchLoginBrowser(ctx, chromePath)
+	browserCtx, procDone, cleanup, err := launchLoginBrowser(ctx, chromePath)
 	if err != nil {
 		return nil, err
 	}
@@ -67,6 +67,8 @@ func (p *cdpLoginPerformer) PerformLogin(ctx context.Context) (*app.Session, err
 		}
 
 		select {
+		case <-procDone:
+			return nil, fmt.Errorf("chrome exited before Spotify login completed")
 		case <-ctx.Done():
 			return nil, fmt.Errorf("login timed out or was cancelled: %w", ctx.Err())
 		case <-time.After(p.pollInterval):
@@ -74,19 +76,19 @@ func (p *cdpLoginPerformer) PerformLogin(ctx context.Context) (*app.Session, err
 	}
 }
 
-func launchLoginBrowser(parent context.Context, chromePath string) (context.Context, func(), error) {
+func launchLoginBrowser(parent context.Context, chromePath string) (context.Context, <-chan struct{}, func(), error) {
 	port, err := reserveTCPPort()
 	if err != nil {
-		return nil, nil, fmt.Errorf("allocating Chrome debug port: %w", err)
+		return nil, nil, nil, fmt.Errorf("allocating Chrome debug port: %w", err)
 	}
 
 	userDataDir, err := os.MkdirTemp("", "spotpilot-chrome-*")
 	if err != nil {
-		return nil, nil, fmt.Errorf("creating Chrome profile dir: %w", err)
+		return nil, nil, nil, fmt.Errorf("creating Chrome profile dir: %w", err)
 	}
 	if err := seedChromeProfile(userDataDir); err != nil {
 		_ = os.RemoveAll(userDataDir)
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	procCtx, cancelProc := context.WithCancel(context.Background())
@@ -104,20 +106,22 @@ func launchLoginBrowser(parent context.Context, chromePath string) (context.Cont
 	if err := cmd.Start(); err != nil {
 		cancelProc()
 		_ = os.RemoveAll(userDataDir)
-		return nil, nil, fmt.Errorf("starting Chrome: %w", err)
+		return nil, nil, nil, fmt.Errorf("starting Chrome: %w", err)
 	}
 
-	waitCh := make(chan error, 1)
+	procDone := make(chan struct{})
+	var procExitErr error
 	go func() {
-		waitCh <- cmd.Wait()
+		procExitErr = cmd.Wait()
+		close(procDone)
 	}()
 
-	if err := waitForChromeDevTools(parent, port, waitCh); err != nil {
+	if err := waitForChromeDevTools(parent, port, procDone, &procExitErr); err != nil {
 		cancelProc()
 		killProcessGroup(cmd.Process)
-		drainWait(waitCh)
+		<-procDone
 		_ = os.RemoveAll(userDataDir)
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	allocCtx, cancelAlloc := chromedp.NewRemoteAllocator(parent, fmt.Sprintf("http://127.0.0.1:%d", port))
@@ -134,22 +138,16 @@ func launchLoginBrowser(parent context.Context, chromePath string) (context.Cont
 		killProcessGroup(cmd.Process)
 
 		select {
-		case err := <-waitCh:
-			_ = err
+		case <-procDone:
 		case <-time.After(2 * time.Second):
 			killProcessGroup(cmd.Process)
-			drainWait(waitCh)
+			<-procDone
 		}
 
 		_ = os.RemoveAll(userDataDir)
 	}
 
-	return browserCtx, cleanup, nil
-}
-
-func drainWait(ch <-chan error) {
-	err := <-ch
-	_ = err
+	return browserCtx, procDone, cleanup, nil
 }
 
 func killProcessGroup(proc *os.Process) {
@@ -280,7 +278,7 @@ func reserveTCPPort() (int, error) {
 	return addr.Port, nil
 }
 
-func waitForChromeDevTools(ctx context.Context, port int, waitCh <-chan error) error {
+func waitForChromeDevTools(ctx context.Context, port int, procDone <-chan struct{}, procExitErr *error) error {
 	client := &http.Client{Timeout: 500 * time.Millisecond}
 	url := fmt.Sprintf("http://127.0.0.1:%d/json/version", port)
 	timer := time.NewTimer(10 * time.Second)
@@ -301,8 +299,8 @@ func waitForChromeDevTools(ctx context.Context, port int, waitCh <-chan error) e
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("waiting for Chrome startup cancelled: %w", ctx.Err())
-		case err := <-waitCh:
-			return fmt.Errorf("chrome exited before devtools became available: %w", err)
+		case <-procDone:
+			return fmt.Errorf("chrome exited before devtools became available: %w", *procExitErr)
 		case <-timer.C:
 			return fmt.Errorf("timed out waiting for Chrome remote debugging endpoint")
 		case <-ticker.C:
